@@ -859,7 +859,11 @@ fn setup_arrow_environment() {
 
 /// Create an Arrow-backed ObjectStore from a URI.
 /// This function provides the same interface as your existing store_for_uri factory.
-pub fn store_for_uri(_uri: &str) -> Result<Box<dyn S3DlioObjectStore>> {
+pub fn store_for_uri(uri: &str) -> Result<Box<dyn S3DlioObjectStore>> {
+    if uri.starts_with("daos://") {
+        crate::daos_uri::DaosUri::parse(uri)?;
+        bail!("DAOS reads require a native build with feature 'backend-daos'");
+    }
     // Ensure environment is set up before any Arrow operations
     setup_arrow_environment();
 

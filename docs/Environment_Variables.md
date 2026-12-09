@@ -93,6 +93,25 @@ S3DLIO_LOAD_DOTENV=/etc/myapp/s3dlio.env python train.py    # exactly that file
 S3DLIO_LOAD_DOTENV=0 s3-cli ls s3://bucket/                 # s3-cli without reading .env
 ```
 
+## DAOS client startup
+
+A wheel built with `backend-daos` initializes the native DAOS client on the first
+`import s3dlio` when `S3DLIO_DAOS_INIT=1`. The default is off. Set it in the
+launcher for each process that will read `daos://` URIs. Import s3dlio before
+starting native threads or importing frameworks that start them. Initialization
+checks the Linux process thread count because DAOS may change the process
+environment. Use `spawn` for Python workers. The CLI initializes the client
+automatically for DAOS reads.
+
+`RUST_DAOS_LIBDFS` can supply the path to `libdfs.so` when it is outside the
+normal loader path. The native client uses the local DAOS agent and its configured
+access to a pool and POSIX container. [DAOS client requirements](https://github.com/potatogim/rust-daos/blob/v0.1.1/README.md#requirements-at-run-time)
+
+If rust-daos reports a fabric memory-registration cache warning for a threaded
+client, set `CRT_MRC_ENABLE=0` in the launcher before DAOS initialization.
+The upstream report includes the affected provider settings and the performance
+cost of disabling the cache. [rust-daos MR cache notes](https://github.com/potatogim/rust-daos/blob/v0.1.1/README.md#known-issue-mr-cache-in-multi-threaded-processes)
+
 ## HTTP Client & Performance Optimization
 
 ### Redirect Following (for AIStore and other S3-compatible services that use 3xx redirects)

@@ -124,7 +124,7 @@ fn split_row<'a>(endpoint: &str, file: &'a str) -> Result<RowParts<'a>, RowUriEr
                 })
             }
         },
-        "az" | "http" | "https" => 1,
+        "az" | "daos" | "http" | "https" => 1,
         "gs" | "gcs" => 0,
         _ => {
             return Err(RowUriError::UnsupportedScheme {
@@ -336,6 +336,10 @@ mod tests {
             "az://acct/cont/k"
         );
         assert_eq!(row_uri("gs://b", "b/k").unwrap(), "gs://b/k");
+        assert_eq!(
+            row_uri("daos://Pool", "Pool/Container/shards/1").unwrap(),
+            "daos://Pool/Container/shards/1"
+        );
         assert_eq!(row_uri("direct://", "/mnt/x").unwrap(), "direct:///mnt/x");
         // full URI in `file` (hand-written rows)
         assert_eq!(

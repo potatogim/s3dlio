@@ -18,6 +18,7 @@ fail=0
 sets=(
   "default|"
   "python wheel|--features extension-module,backend-azure"
+  "DAOS|--features backend-daos,extension-module"
   "full-backends|--features full-backends,extension-module"
   "arrow-backend|--no-default-features --features arrow-backend"
 )

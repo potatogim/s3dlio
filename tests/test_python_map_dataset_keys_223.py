@@ -85,6 +85,42 @@ def run_dataset(uri, env=None, cwd=None):
     return json.loads(lines[-1][len("RESULT ") :])
 
 
+def test_map_dataset_can_be_sent_to_a_spawned_reader(tmp_path):
+    # The same PyDataset backs the file and DAOS wrappers. Only its URI
+    # metadata can go to a freshly initialized DAOS worker.
+    shard = tmp_path / "shard"
+    shard.write_bytes(b"data")
+    child = FAKE_TORCH + """
+    import pickle
+    from s3dlio.torch import ObjectStoreMapDataset
+    ds = ObjectStoreMapDataset(sys.argv[1], return_type="bytes")
+    worker_copy = pickle.loads(pickle.dumps(ds))
+    assert worker_copy[0] == b"data"
+    """
+    proc = run_scenario(child, f"file://{shard}")
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_iterable_dataset_delivers_daos_startup_error():
+    child = FAKE_TORCH + """
+    from s3dlio import torch as wrapper
+    def refuse(*args):
+        raise RuntimeError("DAOS reader failed to initialize")
+    wrapper._core.create_async_loader = refuse
+    ds = wrapper.ObjectStoreIterableDataset.from_prefix(
+        "daos://pool/cont/", return_type="bytes"
+    )
+    try:
+        next(iter(ds))
+    except RuntimeError as exc:
+        assert str(exc) == "DAOS reader failed to initialize"
+    else:
+        raise AssertionError("DAOS initialization error was lost")
+    """
+    proc = run_scenario(child, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+
+
 def object_keys_requested(mock):
     """The key of every non-listing request, in order (path-style: /bkt/<key>)."""
     return [

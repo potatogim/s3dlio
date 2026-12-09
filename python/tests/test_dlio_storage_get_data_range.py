@@ -139,6 +139,22 @@ def _make_torch_storage():
 
 
 class TestGetDataRangeGuard:
+    def test_daos_absolute_uri_keeps_its_container(self):
+        store = _make_storage()
+        store.prefix = "daos://research/training"
+        uri = "daos://research/validation/shard.bin"
+        with mock.patch.object(s3dlio, "get_range") as read:
+            assert store.get_data(uri, offset=4, length=8) is read.return_value
+        read.assert_called_once_with(uri, offset=4, length=8)
+        assert store.get_uri("shard.bin") == "daos://research/training/shard.bin"
+
+    def test_daos_put_rejects_before_reading_the_source(self):
+        store = _make_storage()
+        source = mock.Mock(spec=["read"])
+        with pytest.raises(s3dlio.UnsupportedOperationError, match="read-only"):
+            store.put_data("daos://research/training/shard.bin", source)
+        source.read.assert_not_called()
+
     def test_offset_only_calls_get_range_not_full_get(self):
         """offset given, length omitted (None) -- must call get_range()
         with offset and length=None (read to end), NOT the full get()."""

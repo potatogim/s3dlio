@@ -251,11 +251,38 @@ s3dlio provides unified storage operations across all backends with consistent U
 - **🌐 Google Cloud Storage**: `gs://bucket/prefix/` or `gcs://bucket/prefix/` - Production ready with **RangeEngine** and full ObjectStore integration
 - **📁 Local File System**: `file:///path/to/directory/` - High-speed local file operations with **RangeEngine** support
 - **⚡ DirectIO**: `direct:///path/to/directory/` - Bypass OS cache for maximum I/O performance with **RangeEngine**
+- **DAOS DFS** supports read-only access to existing POSIX containers with `daos://pool/container/path` and the optional `backend-daos` feature.
+
+### Read a DAOS dataset
+
+Build on 64-bit glibc Linux. Reads use the `daos` Rust crate to load the DAOS client libraries at runtime. The client machine needs `daos-client`, a running `daos_agent`, and read access to the pool and POSIX container. Set `RUST_DAOS_LIBDFS` if `libdfs.so` is outside the loader's search path.
+
+```sh
+cargo build --release --locked --bin s3-cli --features backend-daos
+target/release/s3-cli ls daos://tank/datasets/train/
+target/release/s3-cli download daos://tank/datasets/train/shard-0001.tar ./downloads/
+```
+
+The pool and container accept case-sensitive labels or UUIDs. Paths inside the container are literal UTF-8. Full reads, positional reads, typed HEAD, stat, and recursive directory listing are available. A range stops at EOF. DFS reads directly into the buffer returned as Rust `Bytes` or a Python `BytesView`. Writes and reads into a caller-provided buffer return an unsupported-operation error. Each process connects to one DAOS system. [rust-daos client requirements](https://github.com/potatogim/rust-daos/tree/v0.1.1#requirements-at-run-time)
+
+For Python, run `EXTRA_FEATURES=backend-daos ./build_pyo3.sh slim`, then install the wheel in `target/wheels/` matching your Python version. Set `S3DLIO_DAOS_INIT=1` before starting a fresh interpreter and import `s3dlio` before libraries that start native threads. This opt-in allows the extension to initialize DAOS while it has exclusive access to the process environment. Use the `spawn` start method for worker processes and import `s3dlio` first in each worker. For Rust applications, call `s3dlio::daos_init::init_single_threaded()?` in `main` before constructing Tokio. [rust-daos initialization and fork support](https://github.com/potatogim/rust-daos/blob/v0.1.1/README.md#initialisation)
+
+```sh
+S3DLIO_DAOS_INIT=1 python -c 'import s3dlio; print(len(s3dlio.get_range("daos://tank/datasets/train/shard-0001.tar", 0, 512)))'
+```
+
+To check an installation, point the integration test at a small existing DAOS directory and the same directory mounted through dfuse. The test compares bytes, ranges, metadata and one dataset iteration.
+
+```sh
+S3DLIO_TEST_DAOS_DIR=daos://tank/datasets/fixture/ \
+S3DLIO_TEST_DFUSE_DIR=/mnt/dfuse/fixture \
+uv run --no-sync pytest -q python/tests/test_daos_read.py
+```
 
 ### Concurrent Range GET Performance Features
 Concurrent range downloads hide network latency by parallelizing HTTP range requests.
 
-**All backends support concurrent range GETs — but via two different mechanisms:**
+**Concurrent range GETs for cloud and local file backends**
 
 **Mechanism 1 — S3 built-in (on by default)**
 - ✅ **Amazon S3**: Concurrent range splitting enabled by default via `S3DLIO_ENABLE_RANGE_OPTIMIZATION` (default: on). Uses `get_object_concurrent_range_async()` — fires parallel `GetObject(Range: bytes=N-M)` requests via the AWS SDK with lock-free chunk assembly. Controlled by `S3DLIO_RANGE_THRESHOLD_MB` (default: 32 MiB) and `S3DLIO_RANGE_CONCURRENCY` (default: auto-scaled). Disable with `S3DLIO_ENABLE_RANGE_OPTIMIZATION=0`.

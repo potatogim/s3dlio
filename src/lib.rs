@@ -9,6 +9,12 @@ compile_error!("Enable only one of: native-backends or arrow-backend");
 #[cfg(not(any(feature = "native-backends", feature = "arrow-backend")))]
 compile_error!("Must enable either 'native-backends' or 'arrow-backend' feature");
 
+#[cfg(all(
+    feature = "backend-daos",
+    not(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))
+))]
+compile_error!("The 'backend-daos' feature requires 64-bit glibc Linux.");
+
 // ===== Core Public API =====
 // This is the main stable API that external users should use
 pub mod api;
@@ -26,6 +32,11 @@ pub mod capabilities; // pure, environment-free object capabilities (plan §4.5 
 pub mod checksum; // CRC-32C: the checksum every writer reports (#256)
 pub mod config;
 pub mod constants;
+#[cfg(feature = "backend-daos")]
+pub mod daos_init;
+#[cfg(feature = "backend-daos")]
+mod daos_store;
+pub mod daos_uri;
 pub mod data_formats;
 pub mod dotenv; // `.env` handling: the one S3DLIO_LOAD_DOTENV switch (#243)
 pub mod download;
@@ -301,6 +312,15 @@ pub fn _pymod(m: &Bound<PyModule>) -> PyResult<()> {
     // does at import, and `s3dlio/torch.py` imports this module before `torch`; but
     // anything the host imported or started before `import s3dlio` is outside our reach.
     dotenv::apply();
+    if std::env::var_os("S3DLIO_DAOS_INIT").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        #[cfg(feature = "backend-daos")]
+        daos_init::init_single_threaded()
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("{e:#}")))?;
+        #[cfg(not(feature = "backend-daos"))]
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(
+            "S3DLIO_DAOS_INIT=1 requires a wheel built with the 'backend-daos' feature",
+        ));
+    }
     fork_guard::register();
 
     // Auto-size every process-wide thread pool (global Tokio runtime,

@@ -32,6 +32,25 @@ Usage (Option 2 - drop-in):
 import os
 
 
+def _daos_node_type(uri):
+    """Classify a DFS path using the object store's exact-path directory listings."""
+    from dlio_benchmark.common.enumerations import MetadataType
+    import s3dlio
+
+    entries = s3dlio.list(uri)
+    if entries:
+        return MetadataType.FILE if entries == [uri] else MetadataType.DIRECTORY
+    # An empty POSIX container has no parent directory. Listing it has
+    # already checked that the container exists and we can access it.
+    path = uri.removesuffix("/")
+    if path.removeprefix("daos://").count("/") == 1:
+        return MetadataType.DIRECTORY
+    # A missing child and an empty directory both list as empty. Only the
+    # directory appears (with its trailing '/') among the parent's children.
+    parent, _, _ = path.rpartition("/")
+    return MetadataType.DIRECTORY if path + "/" in s3dlio.list(parent + "/") else None
+
+
 # =============================================================================
 # Option 1: New storage type 's3dlio' (recommended)
 # =============================================================================

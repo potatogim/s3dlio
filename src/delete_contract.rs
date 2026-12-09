@@ -296,6 +296,14 @@ pub async fn delete_objects_under_literal_prefix(
     mode: DeleteMode,
     progress: Option<ProgressHook<'_>>,
 ) -> PrefixDeleteReport {
+    // A recursive delete otherwise starts with a read and can even return success
+    // for an empty selection. DAOS is read-only, including for an empty directory.
+    if uri.starts_with("daos://") {
+        return PrefixDeleteReport {
+            delete_problems: vec!["DAOS is read-only; recursive deletion is unsupported".into()],
+            ..PrefixDeleteReport::default()
+        };
+    }
     let chunk_keys = match mode {
         DeleteMode::Batched => DELETE_REQUEST_KEYS,
         DeleteMode::PerObject => 1,
@@ -568,6 +576,21 @@ mod tests {
     }
     fn untyped_not_found_text() -> anyhow::Error {
         anyhow::anyhow!("object not found (a string, not a typed not-found error)")
+    }
+
+    #[tokio::test]
+    async fn daos_recursive_delete_refuses_even_an_empty_directory_before_listing() {
+        let store = Fake::new(&[]);
+        let uri = "daos://pool/container/empty/";
+        let report =
+            delete_objects_under_literal_prefix(&store, uri, None, DeleteMode::Batched, None).await;
+        assert_eq!(report.requested, 0);
+        assert!(report
+            .into_result(uri, None)
+            .unwrap_err()
+            .to_string()
+            .contains("read-only"));
+        assert!(store.calls().is_empty());
     }
 
     #[tokio::test]

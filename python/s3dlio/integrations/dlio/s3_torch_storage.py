@@ -11,6 +11,7 @@ with DLIO's existing infrastructure, it supports ALL s3dlio backends:
   - gs://   - Google Cloud Storage
   - file:// - Local filesystem (POSIX)
   - direct:// - Direct I/O filesystem (O_DIRECT)
+  - daos:// - DAOS POSIX containers (read-only, optional backend)
 
 Installation:
     1. pip install s3dlio  (or install from wheel)
@@ -34,7 +35,7 @@ from dlio_benchmark.storage.s3_storage import S3Storage
 from dlio_benchmark.common.enumerations import NamespaceType, MetadataType
 from dlio_benchmark.utils.utility import Profile
 
-from . import _multipart_config
+from s3dlio.integrations.dlio import _daos_node_type, _multipart_config
 
 dlp = Profile(MODULE_STORAGE)
 _logger = logging.getLogger(__name__)
@@ -52,6 +53,7 @@ class S3PyTorchConnectorStorage(S3Storage):
     - gs://     Google Cloud Storage
     - file://   Local filesystem (POSIX)
     - direct:// Direct I/O filesystem (O_DIRECT)
+    - daos://   DAOS POSIX containers (read-only, optional backend)
 
     Environment Variables by Backend:
 
@@ -131,6 +133,8 @@ class S3PyTorchConnectorStorage(S3Storage):
     def get_node(self, id=""):
         """Get node type (FILE, DIRECTORY, or None)."""
         uri = self.get_uri(id)
+        if uri.startswith("daos://"):
+            return _daos_node_type(uri)
 
         # Check if it's a file
         if hasattr(s3dlio, "exists"):
@@ -177,7 +181,10 @@ class S3PyTorchConnectorStorage(S3Storage):
 
         try:
             # Handle file:// URIs differently (no netloc, path is the full path)
-            if parsed.scheme in ("file", "direct"):
+            if parsed.scheme == "daos":
+                # DFS file names can contain literal '?' and '#' characters.
+                full_uri = id if id.endswith("/") else id + "/"
+            elif parsed.scheme in ("file", "direct"):
                 base_path = parsed.path
                 prefix = base_path.rstrip("/")
                 if prefix and not prefix.endswith("/"):
@@ -263,6 +270,9 @@ class S3PyTorchConnectorStorage(S3Storage):
             offset: Not supported (full object write only)
             length: Not supported (full object write only)
         """
+        if id.startswith("daos://"):
+            raise s3dlio.UnsupportedOperationError("DAOS DFS access is read-only")
+
         # Handle BytesIO objects (from numpy.save, etc.). Zero copy (Rule #1): getbuffer() is a
         # memoryview over the BytesIO's own memory, which put_bytes / the multipart writer
         # read in place; getvalue() would copy the whole payload into a new bytes object.

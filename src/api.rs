@@ -234,6 +234,17 @@ pub fn dataset_for_uri_with_options(
                 .map_err(|e| anyhow::anyhow!("Failed to create Direct I/O dataset: {}", e))?;
             Ok(Box::new(dataset))
         }
+        crate::object_store::Scheme::Daos => {
+            use crate::data_loader::MultiBackendDataset;
+            use crate::object_store::store_for_uri_with_helper_rows;
+
+            let store = store_for_uri_with_helper_rows(uri)?;
+            let prefix = uri.to_owned();
+            let dataset = crate::s3_client::run_on_global_rt(async move {
+                MultiBackendDataset::list_with_store(&prefix, store.into()).await
+            })?;
+            Ok(Box::new(dataset))
+        }
         crate::object_store::Scheme::Gcs => {
             // TODO: Implement GCS dataset
             anyhow::bail!("GCS datasets not yet implemented")

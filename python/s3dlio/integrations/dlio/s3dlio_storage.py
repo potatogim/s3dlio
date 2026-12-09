@@ -2,7 +2,7 @@
 s3dlio storage backend for DLIO Benchmark
 
 This provides a new storage_type 's3dlio' for DLIO, using the s3dlio library
-for high-performance multi-protocol I/O (S3, Azure, GCS, file://, direct://).
+for high-performance multi-protocol I/O, including read-only DAOS DFS access.
 
 Installation:
     1. pip install s3dlio
@@ -25,7 +25,7 @@ from dlio_benchmark.storage.storage_handler import DataStorage, Namespace
 from dlio_benchmark.common.enumerations import NamespaceType, MetadataType
 from dlio_benchmark.utils.utility import Profile
 
-from . import _multipart_config
+from s3dlio.integrations.dlio import _daos_node_type, _multipart_config
 
 dlp = Profile(MODULE_STORAGE)
 _logger = logging.getLogger(__name__)
@@ -86,6 +86,7 @@ class S3dlioStorage(DataStorage):
     - gs://   - Google Cloud Storage
     - file:// - Local filesystem (POSIX)
     - direct:// - Direct I/O filesystem (O_DIRECT)
+    - daos:// - Read-only DAOS POSIX container (requires the DAOS-enabled build)
 
     Configuration (DLIO YAML):
         storage:
@@ -302,7 +303,7 @@ class S3dlioStorage(DataStorage):
 
         Two different rules apply, on purpose (issue #198):
 
-        * A FULL URI (``s3://``, ``az://``, ``gs://``, ``file://``, ``direct://``) is
+        * A FULL URI (``s3://``, ``az://``, ``gs://``, ``file://``, ``direct://``, ``daos://``) is
           used exactly as written: of ``s3://b//k`` only the ``/`` after the bucket
           is a separator, so the object is ``/k``.
         * A NAMESPACE-RELATIVE name is a filesystem-style name, as in 0.9.124: the
@@ -313,7 +314,9 @@ class S3dlioStorage(DataStorage):
           It is not established that DLIO supplies object keys rather than such
           names, and re-keying them would make existing datasets disappear.
         """
-        if path.startswith(("s3://", "az://", "gs://", "file://", "direct://")):
+        if path.startswith(
+            ("s3://", "az://", "gs://", "file://", "direct://", "daos://")
+        ):
             return path
         # Combine with prefix
         prefix = self.prefix.rstrip("/")
@@ -369,6 +372,8 @@ class S3dlioStorage(DataStorage):
     def get_node(self, id=""):
         """Get node type (FILE, DIRECTORY, or None)."""
         uri = self._make_uri(id)
+        if uri.startswith("daos://"):
+            return _daos_node_type(uri)
 
         # Check if it's a file
         if s3dlio.exists(uri):
@@ -458,6 +463,9 @@ class S3dlioStorage(DataStorage):
             length: Not supported (full object write only)
         """
         uri = self._make_uri(id)
+
+        if uri.startswith("daos://"):
+            raise s3dlio.UnsupportedOperationError("DAOS DFS access is read-only")
 
         # Handle BytesIO objects (from numpy.save, etc.). Zero copy (Rule #1): getbuffer() is a
         # memoryview over the BytesIO's own memory, which put_bytes / the multipart writer

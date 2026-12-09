@@ -238,7 +238,7 @@ jobs:
           if [ "$(python -c 'import sys; print(sys.version_info >= (3, 12))')" = "False" ]; then
             SKIP="--skip python_api::python_core_api::caller_buffer_tests"
           fi
-          cargo test --lib --offline --features extension-module,backend-azure -- python_api:: $SKIP
+          cargo test --lib --offline --features extension-module,backend-azure,backend-daos -- python_api:: $SKIP
 
   # Rust-only integration tests that do not depend on the Python version. They
   # run once per OS, in parallel with the `test` matrix, instead of six times
@@ -321,6 +321,10 @@ jobs:
       # the plain `--lib` run in the `test` job does not compile or run it.
       - name: Test (Rust - delete_batch GCS/Azure grouping)
         run: cargo test --release --lib --offline --features backend-gcs,backend-azure delete_batch
+
+      # rust-daos's in-memory DFS exercises the read backend without a DAOS installation.
+      - name: Test (Rust - DAOS reads)
+        run: cargo test --locked --lib --bin s3-cli --offline --features backend-daos daos
 
       # The Apache Arrow object_store backend (#207).  `arrow-backend` and
       # `native-backends` are mutually exclusive, so it is built in isolation

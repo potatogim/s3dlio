@@ -95,11 +95,17 @@ use std::sync::Arc;
 /// calls the factory on a hit, so anything the factory routes on must be in
 /// the key.
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct StoreKey {
-    scheme: String,        // "s3", "az", "gs", "file", "direct"
-    endpoint: String,      // AWS_ENDPOINT_URL or default
-    region: String,        // AWS_REGION or default
-    route: Option<String>, // per-endpoint URL the factory routes this URI to, if any
+enum StoreKey {
+    Daos {
+        pool: String,
+        container: String,
+    },
+    Routed {
+        scheme: String,
+        endpoint: String,
+        region: String,
+        route: Option<String>,
+    },
 }
 
 impl StoreKey {
@@ -108,10 +114,19 @@ impl StoreKey {
     /// the global-client cache entry.
     fn from_uri(uri: &str) -> anyhow::Result<Self> {
         let scheme = uri.split("://").next().unwrap_or("s3");
+        if scheme == "daos" {
+            // The DFS mount belongs to one pool/container. File paths in that
+            // mount share the store independently of AWS configuration.
+            let target = crate::daos_uri::DaosUri::parse(uri)?;
+            return Ok(Self::Daos {
+                pool: target.pool.to_owned(),
+                container: target.container.to_owned(),
+            });
+        }
         let endpoint = crate::s3_client::s3_endpoint_url_from_env().unwrap_or_default();
         let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_string());
 
-        Ok(StoreKey {
+        Ok(Self::Routed {
             scheme: scheme.to_string(),
             endpoint,
             region,
@@ -275,15 +290,14 @@ fn get_or_create_store(
     })
 }
 
-/// `get_many` for `az://` and `gs://`: read every URI through `get_many_with_stores`, with the
-/// stores taken from the process-wide cache ([`get_or_create_store`], issue #204: one store,
-/// and so one Azure/GCS client and connection pool, per [`StoreKey`]) and, when `logger` is
+/// Read each Azure, GCS or DAOS URI through the process-wide cache
+/// ([`get_or_create_store`], issue #204: one store per [`StoreKey`]) and, when `logger` is
 /// `Some`, wrapped to write op-log rows exactly as `get()` does (issue #174).
 ///
 /// `logger` is the caller's snapshot of `global_logger()`, taken on the calling thread
 /// BEFORE `submit_io` like every other entry point (#173/#174). The factory below runs on
 /// global-runtime workers, so it must never reach `run_on_global_rt`: `get_or_create_store`
-/// does that only for host-form `s3://` URIs, which are not az/gs.
+/// does that only for host-form `s3://` URIs.
 async fn get_many_cached_stores(
     uris: Vec<String>,
     max_in_flight: usize,
@@ -293,6 +307,32 @@ async fn get_many_cached_stores(
         get_or_create_store(uri, logger.clone())
     })
     .await
+}
+
+/// The S3 batch helper validates all URIs before issuing requests. Preserve
+/// the same guarantee when selecting DFS for a batch.
+fn is_daos_batch(uris: &[String]) -> anyhow::Result<bool> {
+    let mut schemes = uris.iter().map(|uri| uri.starts_with("daos://"));
+    let daos = schemes.next().unwrap_or(false);
+    anyhow::ensure!(
+        schemes.all(|is_daos| is_daos == daos),
+        "all URIs in a DAOS batch must use daos://"
+    );
+    Ok(daos)
+}
+
+/// Run on the caller or a blocking worker. S3 retains its optimized batch
+/// reader. DFS reuses the process-local mount selected for each individual URI.
+fn read_batch_logged(
+    uris: Vec<String>,
+    max_in_flight: usize,
+    logger: Option<crate::s3_logger::Logger>,
+) -> anyhow::Result<Vec<(String, Bytes)>> {
+    if is_daos_batch(&uris)? {
+        run_on_global_rt(get_many_cached_stores(uris, max_in_flight, logger))
+    } else {
+        crate::s3_utils::get_objects_parallel_logged(&uris, max_in_flight, logger)
+    }
 }
 
 /// Submit async work to the global runtime (io_uring pattern).
@@ -347,8 +387,7 @@ fn parse_put_max_retries(raw: Option<&str>) -> u32 {
 /// stored (see mlcommons/storage#593) — at the cost of one extra round-trip
 /// per object, so it is opt-in rather than the default.
 ///
-/// **Always skipped for `file://` and `direct://`**: local writes have
-/// OS-level durability guarantees so the extra round-trip is never useful.
+/// Skip verification for local writes and for the read-only DAOS backend.
 ///
 /// Env vars (read at call time, no caching needed):
 ///   `S3DLIO_PUT_VERIFY`         — enable HEAD verification + retry, default false
@@ -359,9 +398,8 @@ async fn put_verified_with_retry(
     uri: &str,
     data: Bytes,
 ) -> anyhow::Result<()> {
-    // Local stores have strong write durability — skip the extra HEAD call.
     let scheme = uri.split("://").next().unwrap_or("");
-    if scheme == "file" || scheme == "direct" {
+    if matches!(scheme, "file" | "direct" | "daos") {
         return store.put(uri, data).await;
     }
 
@@ -1330,9 +1368,9 @@ pub fn configure_s3(
     if let Some(bundle) = ca_bundle {
         unsafe { std::env::set_var("AWS_CA_BUNDLE", bundle) };
     }
-    // Clear the store cache so subsequent operations create fresh stores
-    // with the updated configuration rather than reusing stale ones.
-    store_cache().clear();
+    // Rebuild clients keyed on AWS configuration. DFS mounts have an
+    // independent identity and can keep serving their pool/container.
+    store_cache().retain(|key, _| matches!(key, StoreKey::Daos { .. }));
     Ok(())
 }
 
@@ -1413,8 +1451,23 @@ fn stat_async<'py>(py: Python<'py>, uri: &str) -> PyResult<pyo3::Bound<'py, PyAn
 
 #[pyfunction]
 fn stat_many_async<'py>(py: Python<'py>, uris: Vec<String>) -> PyResult<pyo3::Bound<'py, PyAny>> {
+    use futures::{stream, StreamExt, TryStreamExt};
+
+    let logger = global_logger();
     future_into_py(py, async move {
-        let metas = stat_object_many_async(uris).await.map_err(py_err)?;
+        let metas = if is_daos_batch(&uris).map_err(py_err)? {
+            stream::iter(uris)
+                .map(|uri| {
+                    let logger = logger.clone();
+                    async move { get_or_create_store(&uri, logger)?.stat(&uri).await }
+                })
+                .buffered(64)
+                .try_collect::<Vec<_>>()
+                .await
+        } else {
+            stat_object_many_async(uris).await
+        }
+        .map_err(py_err)?;
         // The list of dicts is built inside the exit-safe delivery (issue #302).
         Ok(metas.into_iter().map(StatDict).collect::<Vec<_>>())
     })
@@ -2760,7 +2813,7 @@ pub fn get_many_stats(
 ) -> PyResult<(usize, usize)> {
     require_max_in_flight("max_in_flight", max_in_flight)?;
     py.detach(|| {
-        let res = get_objects_parallel(&uris, max_in_flight).map_err(py_err)?;
+        let res = read_batch_logged(uris, max_in_flight, global_logger()).map_err(py_err)?;
         let total: usize = res.iter().map(|(_, b)| b.len()).sum();
         Ok((res.len(), total))
     })
@@ -2778,8 +2831,7 @@ pub fn get_many_stats_async<'p>(
     let logger = global_logger();
     future_into_py(py, async move {
         let (count, total) = task::spawn_blocking(move || {
-            let res = crate::s3_utils::get_objects_parallel_logged(&uris, max_in_flight, logger)
-                .map_err(py_err)?;
+            let res = read_batch_logged(uris, max_in_flight, logger).map_err(py_err)?;
             let bytes = res.iter().map(|(_, b)| b.len()).sum::<usize>();
             Ok::<(usize, usize), PyErr>((res.len(), bytes))
         })
@@ -2804,8 +2856,7 @@ pub(crate) fn get_many_async_py<'p>(
     future_into_py(py, async move {
         // get_objects_parallel returns Vec<(String, Bytes)> - keep as Bytes for zero-copy
         let pairs: Vec<(String, Bytes)> = task::spawn_blocking(move || {
-            crate::s3_utils::get_objects_parallel_logged(&uris, max_in_flight, logger)
-                .map_err(py_err)
+            read_batch_logged(uris, max_in_flight, logger).map_err(py_err)
         })
         .await
         .map_err(py_err)??;
@@ -3046,8 +3097,8 @@ pub fn get_many(
                     .map(|(u, b)| (u, PyBytesView::new(b)))
                     .collect())
             }
-            Scheme::Azure | Scheme::Gcs => {
-                // Every Azure/GCS store's `get` takes the FULL object URI (#242), so each read
+            Scheme::Azure | Scheme::Gcs | Scheme::Daos => {
+                // These stores take the FULL object URI (#242), so each read
                 // is handed the URI as written. Submit to global runtime (io_uring pattern —
                 // never calls block_on).
                 let logger = global_logger();
@@ -5142,6 +5193,61 @@ mod issue171_store_cache_routing_tests {
 
     const GLOBAL_BUCKET_URI: &str = "s3://plain-bucket-171/key";
     const GLOBAL_BUCKET_URI_2: &str = "s3://another-plain-bucket-171/key";
+
+    #[test]
+    fn daos_cache_keys_group_paths_by_pool_and_container() {
+        let key = |uri| StoreKey::from_uri(uri).unwrap();
+        assert!(key("daos://P/C/a") == key("daos://P/C/b"));
+        assert!(key("daos://P/C/a") != key("daos://P/D/a"));
+        assert!(key("daos://P/C/a") != key("daos://Q/C/a"));
+        assert!(StoreKey::from_uri("daos://P//a").is_err());
+    }
+
+    #[test]
+    fn daos_batch_rejects_a_mixed_scheme_in_either_order() {
+        let mut uris = vec!["s3://b/file".to_owned(), "daos://p/c/file".to_owned()];
+        assert!(is_daos_batch(&uris).is_err());
+        uris.reverse();
+        assert!(is_daos_batch(&uris).is_err());
+    }
+
+    #[cfg(feature = "backend-daos")]
+    #[test]
+    fn daos_batch_reads_keep_container_contents_and_input_order() {
+        use crate::daos_store::DaosObjectStore;
+        use daos::{mock::MemDfs, ConnectOptions, Dfs};
+
+        let pool = "PythonBatch";
+        let mut uris = Vec::new();
+        for (container, content) in [("train", b"one"), ("validation", b"two")] {
+            let mock = Arc::new(MemDfs::new());
+            let dfs = Dfs::connect_mock_with(mock.clone(), &ConnectOptions::new(pool, container))
+                .unwrap();
+            dfs.write("/shard", content).unwrap();
+            let uri = format!("daos://{pool}/{container}/shard");
+            let slot = StoreSlot::new();
+            slot.store
+                .get_or_init(|| Arc::new(DaosObjectStore::with_mock(mock)));
+            store_cache().insert(StoreKey::from_uri(&uri).unwrap(), Arc::new(slot));
+            uris.push(uri);
+        }
+        uris.push(uris[0].clone());
+        let got = read_batch_logged(uris.clone(), 3, None).unwrap();
+        assert_eq!(got.len(), 3);
+        for ((uri, bytes), (expected_uri, contents)) in got
+            .into_iter()
+            .zip(uris.iter().zip([b"one", b"two", b"one"]))
+        {
+            assert_eq!(&uri, expected_uri);
+            let buffer = bytes.as_ptr();
+            let view = PyBytesView::new(bytes);
+            assert_eq!(view.bytes.as_ptr(), buffer);
+            assert_eq!(view.bytes.as_ref(), contents);
+        }
+        for uri in &uris {
+            store_cache().remove(&StoreKey::from_uri(uri).unwrap());
+        }
+    }
 
     fn host_form(port: u16, bucket: &str) -> String {
         format!("s3://127.0.0.1:{port}/{bucket}/some/key")

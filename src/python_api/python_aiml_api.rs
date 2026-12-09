@@ -120,9 +120,12 @@ impl Drop for PyDataset {
 impl PyDataset {
     #[new]
     #[pyo3(signature = (uri, opts=None))]
-    fn new(uri: &str, opts: Option<Bound<'_, PyDict>>) -> PyResult<Self> {
+    fn new(py: Python<'_>, uri: &str, opts: Option<Bound<'_, PyDict>>) -> PyResult<Self> {
         let o = opts_from_dict(opts);
-        let dataset = dataset_for_uri_with_options(uri, &o).map_err(py_err)?;
+        // Enumerating a DFS tree can perform many blocking directory reads.
+        let dataset = py
+            .detach(|| dataset_for_uri_with_options(uri, &o))
+            .map_err(py_err)?;
         Ok(Self {
             inner: std::mem::ManuallyDrop::new(Arc::from(dataset)),
             stamp: crate::fork_guard::ForkStamp::new(),
@@ -2573,8 +2576,12 @@ pub fn load_numpy_array(
 /// Create a dataset from any supported URI scheme
 #[pyfunction]
 #[pyo3(signature = (uri, opts=None))]
-pub fn create_dataset(uri: &str, opts: Option<Bound<'_, PyDict>>) -> PyResult<PyDataset> {
-    PyDataset::new(uri, opts)
+pub fn create_dataset(
+    py: Python<'_>,
+    uri: &str,
+    opts: Option<Bound<'_, PyDict>>,
+) -> PyResult<PyDataset> {
+    PyDataset::new(py, uri, opts)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3313,7 +3320,7 @@ pub fn create_async_loader(
     }
 
     // Generic path: S3BytesDataset (or any other URI-scheme dataset)
-    let dataset = create_dataset(uri, opts.clone())?;
+    let dataset = create_dataset(py, uri, opts.clone())?;
 
     // For async loaders, default to batch_size = 1 for intuitive individual item iteration
     let mut loader_opts = opts_from_dict(opts);
@@ -3348,7 +3355,7 @@ pub struct PyS3DatasetCompat {
 impl PyS3DatasetCompat {
     #[new]
     #[pyo3(signature = (uri, opts=None))]
-    fn new(uri: &str, opts: Option<Bound<'_, PyDict>>) -> PyResult<Self> {
+    fn new(py: Python<'_>, uri: &str, opts: Option<Bound<'_, PyDict>>) -> PyResult<Self> {
         use crate::object_store::infer_scheme;
 
         if !matches!(infer_scheme(uri), crate::object_store::Scheme::S3) {
@@ -3358,7 +3365,7 @@ impl PyS3DatasetCompat {
         }
 
         eprintln!("Warning: PyS3Dataset is deprecated. Use PyDataset or create_dataset() instead.");
-        let dataset = PyDataset::new(uri, opts)?;
+        let dataset = PyDataset::new(py, uri, opts)?;
         Ok(Self { inner: dataset })
     }
 
@@ -3386,7 +3393,7 @@ pub struct PyS3AsyncDataLoaderCompat {
 impl PyS3AsyncDataLoaderCompat {
     #[new]
     #[pyo3(signature = (uri, opts=None))]
-    fn new(uri: &str, opts: Option<Bound<'_, PyDict>>) -> PyResult<Self> {
+    fn new(py: Python<'_>, uri: &str, opts: Option<Bound<'_, PyDict>>) -> PyResult<Self> {
         use crate::object_store::infer_scheme;
 
         if !matches!(infer_scheme(uri), crate::object_store::Scheme::S3) {
@@ -3399,7 +3406,7 @@ impl PyS3AsyncDataLoaderCompat {
         // Build a PyBytesAsyncDataLoader directly (the compat type wraps that struct).
         // We can't call create_async_loader() here because its return type is now
         // PyObject (to accommodate both PyBytesAsyncDataLoader and PyParquetStreamLoader).
-        let dataset = create_dataset(uri, opts.clone())?;
+        let dataset = create_dataset(py, uri, opts.clone())?;
         let mut loader_opts = opts_from_dict(opts);
         if loader_opts.batch_size == LoaderOptions::default().batch_size {
             loader_opts.batch_size = 1;

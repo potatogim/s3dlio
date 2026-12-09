@@ -107,6 +107,22 @@ def _make_torch_storage():
     return object.__new__(s3_torch_storage.S3PyTorchConnectorStorage)
 
 
+def test_daos_walk_preserves_literal_directory_name():
+    directory = "daos://Pool/Cont/dir?#1"
+    with mock.patch.object(
+        s3dlio, "list", return_value=[directory + "/file"]
+    ) as listing:
+        assert _make_torch_storage().walk_node(directory) == ["file"]
+    listing.assert_called_once_with(directory + "/")
+
+
+def test_daos_write_is_rejected_before_reading_the_source():
+    source = mock.Mock(spec=["read"])
+    with pytest.raises(s3dlio.UnsupportedOperationError, match="read-only"):
+        _make_torch_storage().put_data("daos://Pool/Cont/file", source)
+    source.read.assert_not_called()
+
+
 class TestWalkNodePreservesSubdirectoryStructure:
     def test_nested_keys_keep_their_subdirectory_prefix(self):
         store = _make_torch_storage()

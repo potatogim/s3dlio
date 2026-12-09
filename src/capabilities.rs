@@ -49,7 +49,7 @@ use crate::s3_utils::{S3FirstSegment, S3UriComponents};
 #[non_exhaustive]
 pub struct Capabilities {
     /// The provider named by the URI: `"s3"`, `"az"`, `"gs"` (for `gs://` and `gcs://`),
-    /// `"file"`, `"direct"` or `"unknown"`.
+    /// `"file"`, `"direct"`, `"daos"` or `"unknown"`.
     pub provider: &'static str,
     /// The caller-buffer GET (`get_into`) is available.
     pub get_into: bool,
@@ -87,6 +87,7 @@ const GCS_OFFICIAL_COMPILED: bool = cfg!(feature = "backend-gcs");
 /// | `az://`, Azure blob host | true only when `backend-azure` is compiled |
 /// | `gs://`, `gcs://` | true only with `backend-gcs` (the official SDK) |
 /// | `file://`, `direct://` | true (every build: the local file stores do not depend on a backend) |
+/// | `daos://` | `get_into` false, `head` true with native `backend-daos` |
 /// | unknown scheme | provider `"unknown"`, false |
 /// | any `arrow-backend` build | false (except `file://` and `direct://`, above) |
 ///
@@ -118,6 +119,14 @@ pub fn object_capabilities(uri: &str) -> Result<Capabilities> {
             parse_gs_uri_pure(uri)?;
             let on = NATIVE_BACKENDS && GCS_OFFICIAL_COMPILED;
             Ok(Capabilities::new("gs", on, on))
+        }
+        Scheme::Daos => {
+            crate::daos_uri::DaosUri::parse(uri)?;
+            Ok(Capabilities::new(
+                "daos",
+                false,
+                cfg!(feature = "backend-daos"),
+            ))
         }
         // The local file stores implement both operations whatever backend is compiled (#295).
         Scheme::File => Ok(Capabilities::new("file", true, true)),

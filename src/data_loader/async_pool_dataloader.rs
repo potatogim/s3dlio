@@ -47,6 +47,13 @@ impl MultiBackendDataset {
     /// Create dataset from URI prefix using appropriate backend
     pub async fn from_prefix(prefix_uri: &str) -> Result<Self> {
         let store: Arc<dyn ObjectStore> = Arc::from(store_for_uri_with_helper_rows(prefix_uri)?);
+        Self::list_with_store(prefix_uri, store).await
+    }
+
+    pub(crate) async fn list_with_store(
+        prefix_uri: &str,
+        store: Arc<dyn ObjectStore>,
+    ) -> Result<Self> {
         let uris = store.list(prefix_uri, true).await?;
         // An `s3://` URI that selects nothing (a bare partial name, #213) is an error,
         // not a dataset of zero samples. The other backends do not follow the s3://
@@ -69,6 +76,14 @@ impl MultiBackendDataset {
 
         // One store serves every URI: refuse URIs naming another server (#197).
         crate::object_store::ensure_s3_uris_share_first_uris_server(&uris)?;
+
+        // A DAOS manifest can span pools and containers. Each entry must name a
+        // file; keep its full URI, position and any intentional duplicates.
+        if uris.iter().any(|uri| uri.starts_with("daos://")) {
+            for uri in &uris {
+                crate::daos_uri::DaosUri::parse(uri)?.require_file()?;
+            }
+        }
 
         // Use first URI to determine backend
         let store: Arc<dyn ObjectStore> = Arc::from(store_for_uri_with_helper_rows(&uris[0])?);
@@ -113,10 +128,7 @@ impl Dataset for MultiBackendDataset {
             .ok_or(DatasetError::IndexOutOfRange(idx))?;
 
         // Return Bytes directly - zero-copy!
-        self.store
-            .get(uri)
-            .await
-            .map_err(|e| DatasetError::from(e.to_string()))
+        self.store.get(uri).await.map_err(DatasetError::from)
     }
 }
 
@@ -494,5 +506,51 @@ impl LoaderOptions {
     ) -> ReceiverStream<Result<Vec<Bytes>, DatasetError>> {
         let pool_config = self.to_pool_config();
         AsyncPoolDataLoader::new(dataset, self).stream_with_pool(pool_config)
+    }
+}
+
+#[cfg(all(test, feature = "backend-daos"))]
+mod daos_dataset_tests {
+    use super::*;
+    use crate::daos_store::DaosObjectStore;
+
+    #[tokio::test]
+    async fn listed_files_are_indexed_in_order_and_read_through_the_store() {
+        let mock = Arc::new(daos::mock::MemDfs::new());
+        let writer = daos::Dfs::connect_mock(mock.clone()).unwrap();
+        writer.write("/train/sub/b", b"second").unwrap();
+        writer.write("/train/a", b"first").unwrap();
+        writer.write("/other/c", b"not in dataset").unwrap();
+        let store = Arc::new(DaosObjectStore::with_mock(mock));
+        let ds = MultiBackendDataset::list_with_store("daos://pool/cont/train/", store)
+            .await
+            .unwrap();
+        assert_eq!(
+            ds.keys().unwrap(),
+            ["daos://pool/cont/train/a", "daos://pool/cont/train/sub/b"]
+        );
+        assert_eq!(ds.get(0).await.unwrap().as_ref(), b"first");
+        assert_eq!(ds.get(1).await.unwrap().as_ref(), b"second");
+        assert!(matches!(
+            ds.get(2).await,
+            Err(DatasetError::IndexOutOfRange(2))
+        ));
+    }
+
+    #[test]
+    fn manifest_preserves_container_order_and_duplicates_without_listing() {
+        let uris: Vec<String> = ["daos://p/contB/x", "daos://p/contA/x", "daos://p/contB/x"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let ds = crate::api::dataset_from_uris(uris.clone()).unwrap();
+        assert_eq!(ds.uris().unwrap(), uris);
+        for mixed in [
+            ["daos://p/c/x", "daos://p/c/"],
+            ["file:///tmp/x", "daos://p/c/x"],
+            ["daos://p/c/x", "file:///tmp/x"],
+        ] {
+            assert!(crate::api::dataset_from_uris(mixed.map(str::to_owned).into()).is_err());
+        }
     }
 }

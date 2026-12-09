@@ -99,6 +99,23 @@ macro_rules! safe_println {
 
 // -- Commands
 
+/// Read a keylist once: startup and GET must act on exactly the same URIs,
+/// including when the list is supplied through a pipe.
+fn read_keylist(path: &Path) -> Result<Vec<String>> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("Failed to read keylist file: {path:?}"))?;
+    let uris: Vec<_> = content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_owned)
+        .collect();
+    if uris.is_empty() {
+        bail!("No URIs found in keylist file: {path:?}");
+    }
+    Ok(uris)
+}
+
 #[derive(Parser)]
 #[command(author, version, about)]
 struct Cli {
@@ -263,7 +280,7 @@ enum Command {
         #[arg(long = "concurrent", value_parser = parse_jobs)]
         concurrent: Option<usize>,
 
-        /// File containing list of S3 URIs to read (one per line).
+        /// File containing storage URIs to read (one per line).
         #[arg(long = "keylist")]
         keylist: Option<PathBuf>,
 
@@ -356,7 +373,7 @@ enum Command {
         #[arg(short = 'c', long = "create-bucket")]
         create_bucket: bool,
     },
-    /// Download objects from any storage backend (S3, Azure, GCS, file://, direct://)
+    /// Download objects from a storage backend (including daos:// on a DAOS-enabled build)
     ///
     /// On s3:// the source URI is a name, never a bare prefix and never a regex:
     /// `download s3://b/file.txt dir` downloads `file.txt` and NEVER `file.txt.bak`;
@@ -409,7 +426,7 @@ enum Command {
         create_bucket: bool,
     },
 
-    /// List objects at a storage URI (s3://, az://, gs://, file://, direct://)
+    /// List objects at a storage URI (s3://, az://, gs://, file://, direct://, daos://)
     ///
     /// On s3:// the URI is a name, never a bare prefix and never a regex: `ls s3://b/file.txt` lists
     /// `file.txt` and NEVER `file.txt.bak`; `ls s3://b/dl` lists the directory entry `dl/` (never
@@ -562,6 +579,78 @@ fn is_storage_uri(path_or_uri: &str) -> bool {
         || path_or_uri.starts_with("azure://")
         || path_or_uri.starts_with("file://")
         || path_or_uri.starts_with("direct://")
+        || path_or_uri.starts_with("daos://")
+}
+
+#[derive(Debug, Default)]
+struct ReadSelection {
+    keylist: Option<Vec<String>>,
+    filter: Option<ListPattern>,
+}
+
+impl Command {
+    /// Validate the selection before opening a keylist, loading a client or
+    /// creating the runtime. An invalid regex never issues a storage request.
+    fn prepare_selection(&self) -> Result<ReadSelection> {
+        let (pattern, keylist) = match self {
+            Self::Get {
+                uri,
+                pattern,
+                keylist,
+                recursive,
+                offset,
+                length,
+                endpoints,
+                ..
+            } => {
+                let ranged = offset.is_some() || length.is_some();
+                if pattern.is_some() && (keylist.is_some() || ranged) {
+                    bail!("--pattern selects among the objects the URI selects; it cannot be combined with --keylist or --offset/--length");
+                }
+                if ranged && (keylist.is_some() || *recursive) {
+                    bail!("Range requests (--offset/--length) are only supported for single-object GET, not with --keylist or --recursive");
+                }
+                if endpoints.is_some()
+                    && keylist.is_none()
+                    && uri.as_deref().is_some_and(|uri| !uri.starts_with("s3://"))
+                {
+                    bail!("--endpoints requires an s3:// URI");
+                }
+                (pattern, keylist.as_deref())
+            }
+            Self::Download { pattern, .. } | Self::GenericList { pattern, .. } => (pattern, None),
+            _ => return Ok(ReadSelection::default()),
+        };
+        Ok(ReadSelection {
+            filter: pattern.as_deref().map(ListPattern::new).transpose()?,
+            keylist: keylist.map(read_keylist).transpose()?,
+        })
+    }
+
+    #[cfg(feature = "backend-daos")]
+    /// Only reads require a DAOS runtime. The read-only store rejects writes.
+    fn first_daos_read<'a>(&'a self, selection: &'a ReadSelection) -> Option<&'a str> {
+        let src = match self {
+            Self::Get {
+                uri,
+                endpoints: None,
+                ..
+            } => match selection.keylist.as_ref() {
+                Some(keys) => {
+                    return keys
+                        .iter()
+                        .find(|uri| uri.starts_with("daos://"))
+                        .map(String::as_str)
+                }
+                None => uri.as_ref()?,
+            },
+            Self::Stat { uri } | Self::GenericList { uri, .. } => uri,
+            Self::Download { src, .. } => src,
+            Self::Cp { src, dest, .. } if !is_storage_uri(dest) => src,
+            _ => return None,
+        };
+        src.starts_with("daos://").then_some(src.as_str())
+    }
 }
 
 /// Strip visual thousands-separator characters from a human-readable number string.
@@ -785,7 +874,25 @@ fn run() -> Result<()> {
         eprintln!("warning: {problem}");
     }
 
-    build_runtime()?.block_on(async_main())
+    let cli = Cli::parse();
+    let selection = cli.cmd.prepare_selection()?;
+    // Apply CLI overrides while the environment is still single-threaded,
+    // before DAOS or Tokio can start threads that call getenv.
+    if let Some(ref url) = cli.endpoint_url {
+        s3dlio::s3_client::set_s3_endpoint_override(url);
+    }
+    if let Some(ref region) = cli.region {
+        unsafe { std::env::set_var("AWS_DEFAULT_REGION", region) };
+    }
+    if let Some(ref bundle) = cli.ca_bundle {
+        unsafe { std::env::set_var("AWS_CA_BUNDLE", bundle) };
+    }
+    #[cfg(feature = "backend-daos")]
+    if let Some(uri) = cli.cmd.first_daos_read(&selection) {
+        s3dlio::capabilities::object_capabilities(uri)?;
+        s3dlio::daos_init::init_single_threaded()?;
+    }
+    build_runtime()?.block_on(async_main(cli, selection))
 }
 
 /// The CLI's runtime: multi-thread, workers marked for the file-store hand-off (#295).
@@ -809,25 +916,7 @@ mod runtime_marker_tests {
     }
 }
 
-async fn async_main() -> Result<()> {
-    let cli = Cli::parse();
-
-    // If --endpoint-url was given on the command line, inject it into the
-    // environment now — before any S3 client is initialised — so that all
-    // downstream code (aws_s3_client_async, list_buckets, store_for_uri, …)
-    // picks it up via AWS_ENDPOINT_URL without modification.
-    // CLI flag takes precedence over whatever is already in the environment.
-    // AWS_ENDPOINT_URL_S3, if set, is overridden too: it would otherwise win (#183).
-    if let Some(ref url) = cli.endpoint_url {
-        s3dlio::s3_client::set_s3_endpoint_override(url);
-    }
-    if let Some(ref region) = cli.region {
-        unsafe { std::env::set_var("AWS_DEFAULT_REGION", region) };
-    }
-    if let Some(ref bundle) = cli.ca_bundle {
-        unsafe { std::env::set_var("AWS_CA_BUNDLE", bundle) };
-    }
-
+async fn async_main(cli: Cli, selection: ReadSelection) -> Result<()> {
     // Initialize tracing with env filter (compatible with dl-driver/s3-bench)
     // NOTE: 2025-12-03 - Debug-level logging for ALL crates causes hangs during AWS SDK operations.
     // Root cause: h2, hyper, and AWS SDK crates deadlock when debug/trace logging is active
@@ -914,14 +1003,13 @@ async fn async_main() -> Result<()> {
         // New, with regex and recursion
         Command::Get {
             uri,
-            pattern,
             jobs,
             concurrent,
-            keylist,
             recursive,
             offset,
             length,
             endpoints,
+            ..
         } => {
             // Only check AWS credentials if URI is S3
             if let Some(uri_str) = &uri {
@@ -931,10 +1019,9 @@ async fn async_main() -> Result<()> {
             }
             get_cmd(
                 uri.as_deref(),
-                pattern.as_deref(),
+                selection,
                 jobs,
                 concurrent,
-                keylist.as_deref(),
                 recursive,
                 offset,
                 length,
@@ -1093,11 +1180,9 @@ async fn async_main() -> Result<()> {
             dest_dir,
             jobs,
             recursive,
-            pattern,
+            ..
         } => {
-            // Compile the explicit --pattern first: an invalid regex fails here, before any
-            // credential lookup, listing request or file creation (#213).
-            let filter = pattern.as_deref().map(ListPattern::new).transpose()?;
+            let filter = selection.filter;
 
             // Pre-tune GCS subchannels to match download concurrency.
             s3dlio::set_gcs_channel_count(jobs);
@@ -1340,14 +1425,14 @@ async fn async_main() -> Result<()> {
         Command::GenericList {
             uri,
             recursive,
-            pattern,
             count_only,
+            ..
         } => {
             // Check AWS credentials only for S3 URIs
             if requires_aws_credentials(&uri) {
                 check_aws_credentials()?;
             }
-            generic_list_cmd(&uri, recursive, pattern.as_deref(), count_only).await?
+            generic_list_cmd(&uri, recursive, selection.filter.as_ref(), count_only).await?
         }
     } // End of match cli.cmd
 
@@ -1366,14 +1451,14 @@ async fn async_main() -> Result<()> {
 async fn generic_list_cmd(
     uri: &str,
     recursive: bool,
-    pattern: Option<&str>,
+    filter: Option<&ListPattern>,
     count_only: bool,
 ) -> Result<()> {
     use futures::stream::StreamExt;
 
     debug!(
         "generic_list_cmd: uri='{}', recursive={}, pattern={:?}, count_only={}",
-        uri, recursive, pattern, count_only
+        uri, recursive, filter, count_only
     );
 
     // Helper to format numbers with commas
@@ -1391,16 +1476,6 @@ async fn generic_list_cmd(
 
     let logger = global_logger();
     let store = store_for_uri_with_logger(uri, logger)?;
-
-    // Compile the explicit --pattern, if any, before anything is listed. The URI itself is a
-    // exact name / directory / glob, never a regex (issue #213). The pattern is matched against the
-    // entry relative to the listing base (see `s3dlio::list_pattern`), e.g. listing
-    // s3://bucket/prefix/ and key s3://bucket/prefix/foo/bar -> the pattern sees "foo/bar".
-    let filter = pattern.map(ListPattern::new).transpose()?;
-    debug!(
-        "generic_list_cmd: cli pattern={:?} (matched against the path relative to the listing base of '{}')",
-        pattern, uri
-    );
 
     let mut stream = store.list_stream(uri, recursive);
     let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1450,7 +1525,7 @@ async fn generic_list_cmd(
         let key = result?;
 
         // Apply the explicit client-side regex to the path relative to the listing base
-        if let Some(ref filter) = filter {
+        if let Some(filter) = filter {
             if !filter.is_match(uri, &key) {
                 continue;
             }
@@ -1548,10 +1623,9 @@ async fn stat_cmd(uri: &str) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 async fn get_cmd(
     uri: Option<&str>,
-    pattern: Option<&str>,
+    selection: ReadSelection,
     jobs: usize,
     concurrent: Option<usize>,
-    keylist: Option<&std::path::Path>,
     recursive: bool,
     offset: Option<u64>,
     length: Option<u64>,
@@ -1560,40 +1634,14 @@ async fn get_cmd(
     // Determine concurrency level (prefer concurrent over jobs for mp compatibility)
     let concurrency = concurrent.unwrap_or(jobs);
 
-    // Compile the explicit --pattern before anything else: an invalid regex fails here, with no
-    // request sent (#213). The URI itself is an exact name, a directory or a glob, never a regex.
-    let filter = pattern.map(ListPattern::new).transpose()?;
-    if filter.is_some() && (keylist.is_some() || offset.is_some() || length.is_some()) {
-        bail!("--pattern selects among the objects the URI selects; it cannot be combined with --keylist or --offset/--length");
-    }
+    let ReadSelection { keylist, filter } = selection;
 
     // Pre-tune GCS subchannels to match concurrency before the first GCS client init.
     // The GCS client is a process-wide singleton (OnceCell); this must be called
     // before any GCS store is created.  S3DLIO_GCS_GRPC_CHANNELS env var overrides.
     s3dlio::set_gcs_channel_count(concurrency);
 
-    // Validate range request parameters
-    if (offset.is_some() || length.is_some()) && (keylist.is_some() || recursive) {
-        bail!("Range requests (--offset/--length) are only supported for single-object GET, not with --keylist or --recursive");
-    }
-
-    // Handle keylist mode vs URI mode
-    if let Some(keylist_path) = keylist {
-        // Read URIs from keylist file
-        let keylist_content = std::fs::read_to_string(keylist_path)
-            .with_context(|| format!("Failed to read keylist file: {:?}", keylist_path))?;
-
-        let mut uris: Vec<String> = keylist_content
-            .lines()
-            .map(|line| line.trim())
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .map(|line| line.to_string())
-            .collect();
-
-        if uris.is_empty() {
-            bail!("No URIs found in keylist file: {:?}", keylist_path);
-        }
-
+    if let Some(mut uris) = keylist {
         // When --endpoints is given, build a shared MultiEndpointStore.
         // Rewrite all keylist URIs to use the first endpoint as the base;
         // the store will round-robin them across all endpoints on each get().
@@ -1735,11 +1783,8 @@ async fn get_cmd(
     }
 
     // Handle single-object range request
-    if let Some(offset_val) = offset {
-        // Range request mode - single object only
-        if recursive {
-            bail!("Range requests (--offset/--length) cannot be combined with --recursive");
-        }
+    if offset.is_some() || length.is_some() {
+        let offset_val = offset.unwrap_or(0);
 
         let logger = global_logger();
         let store = store_for_uri_with_logger(uri_str, logger)?;
@@ -1751,10 +1796,10 @@ async fn get_cmd(
         let byte_count = data.len() as u64;
         let throughput_mb_s = (byte_count as f64 / (1024.0 * 1024.0)) / dt.as_secs_f64();
 
-        let range_desc = if let Some(len) = length {
-            format!("bytes {}-{}", offset_val, offset_val + len - 1)
-        } else {
-            format!("bytes {}-EOF", offset_val)
+        let range_desc = match length {
+            Some(0) => format!("empty range at byte {offset_val}"),
+            Some(len) => format!("bytes {offset_val}-{}", offset_val.saturating_add(len - 1)),
+            None => format!("bytes {offset_val}-EOF"),
         };
 
         println!(
@@ -1773,9 +1818,6 @@ async fn get_cmd(
     // across all endpoints via a shared MultiEndpointStore.
     let logger = global_logger();
     let multi_store: Option<Arc<MultiEndpointStore>> = if let Some(endpoints_str) = endpoints {
-        if !uri_str.starts_with("s3://") {
-            bail!("--endpoints requires an s3:// URI");
-        }
         // Extract the bucket/prefix path from the URI and build per-endpoint URIs.
         let path = uri_str.strip_prefix("s3://").unwrap_or(uri_str);
         let path = if path.ends_with('/') {
@@ -2407,6 +2449,55 @@ mod tests {
     };
     use clap::Parser;
     use s3dlio::constants::MAX_JOBS;
+
+    #[cfg(feature = "backend-daos")]
+    #[test]
+    fn daos_startup_follows_read_sources_including_mixed_keylists() {
+        let uri = "daos://Pool/Container/train.bin";
+        for (args, expected) in [
+            (vec!["ls", uri], Some(uri)),
+            (vec!["get", uri, "--length", "0"], Some(uri)),
+            (vec!["download", uri, "out"], Some(uri)),
+            (vec!["cp", uri, "out"], Some(uri)),
+            (vec!["cp", "in", uri], None),
+            (vec!["get", "file:///tmp/in"], None),
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("s3-cli").chain(args)).unwrap();
+            let selection = cli.cmd.prepare_selection().unwrap();
+            assert_eq!(cli.cmd.first_daos_read(&selection), expected);
+        }
+        let keys = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(keys.path(), format!("# comment\nfile:///tmp/in\n{uri}\n")).unwrap();
+        let cli =
+            Cli::try_parse_from(["s3-cli", "get", "--keylist", keys.path().to_str().unwrap()])
+                .unwrap();
+        let selection = cli.cmd.prepare_selection().unwrap();
+        drop(keys);
+        assert_eq!(cli.cmd.first_daos_read(&selection), Some(uri));
+        assert_eq!(selection.keylist.unwrap(), ["file:///tmp/in", uri]);
+    }
+
+    #[test]
+    fn get_rejects_conflicting_options_before_opening_a_keylist() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let cli = Cli::try_parse_from([
+            "s3-cli",
+            "get",
+            "--keylist",
+            missing.to_str().unwrap(),
+            "--length",
+            "10",
+        ])
+        .unwrap();
+        let error = cli
+            .cmd
+            .prepare_selection()
+            .expect_err("conflicting options");
+        assert!(error
+            .to_string()
+            .contains("only supported for single-object GET"));
+    }
 
     // ------------------------------------------------------------------
     // extract_container_name — no network access, pure string parsing

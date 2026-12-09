@@ -198,9 +198,13 @@ class S3Item:
         self._data = data
         self._closed = False
 
-        # Parse URI to extract bucket and key
-        parsed = urlparse(uri)
-        self._bucket, self._key = self._parse_uri_parts(parsed)
+        # DFS paths are literal, including '?' and '#' in file names.
+        if uri.startswith("daos://"):
+            pool, _, path = uri.removeprefix("daos://").partition("/")
+            container, _, self._key = path.partition("/")
+            self._bucket = f"daos://{pool}/{container}"
+        else:
+            self._bucket, self._key = self._parse_uri_parts(urlparse(uri))
 
     def _parse_uri_parts(self, parsed):
         """Extract bucket/container and key from parsed URI."""
@@ -236,7 +240,7 @@ class S3Item:
 
     @property
     def bucket(self) -> str:
-        """Bucket name (or container for Azure, account for GCS)."""
+        """Bucket name, or the full daos://pool/container identity for DFS."""
         return self._bucket
 
     @property
@@ -684,14 +688,17 @@ class S3Client:
         self.config = s3client_config or S3ClientConfig()
 
     def _make_uri(self, bucket, key):
-        """Build full s3:// URI from bucket and key."""
+        """Use full object URIs as supplied and resolve keys inside their bucket."""
         if (
             key.startswith("s3://")
             or key.startswith("az://")
             or key.startswith("gs://")
             or key.startswith("file://")
+            or key.startswith("daos://")
         ):
             return key
+        if isinstance(bucket, str) and bucket.startswith("daos://"):
+            return f"{bucket.rstrip('/')}/{key}"
         return f"s3://{bucket}/{key}"
 
     def put_object(self, bucket, key):
@@ -710,6 +717,8 @@ class S3Client:
             Writer object with write() and close() methods
         """
         uri = self._make_uri(bucket, key)
+        if uri.startswith("daos://"):
+            raise _core.UnsupportedOperationError("DAOS DFS access is read-only")
 
         class _S3Writer:
             def __init__(self, uri):
@@ -799,15 +808,11 @@ class S3Client:
         Yields:
             ListObjectResult with object_info list
         """
-        if (
-            prefix.startswith("s3://")
-            or prefix.startswith("az://")
-            or prefix.startswith("gs://")
-            or prefix.startswith("file://")
-        ):
-            uri = prefix if prefix.endswith("/") else prefix + "/"
-        else:
-            uri = f"s3://{bucket}/{prefix}"
+        uri = self._make_uri(bucket, prefix)
+        # Full cloud/file URIs select directories here. DFS accepts the exact
+        # path so list_objects(item.bucket, item.key) can also select one file.
+        if uri == prefix and not uri.startswith("daos://") and not uri.endswith("/"):
+            uri += "/"
 
         class ObjectInfo:
             """Object metadata"""
@@ -832,6 +837,8 @@ class S3Client:
             object_infos = [ObjectInfo(obj) for obj in objects]
             yield ListObjectResult(object_infos)
         except Exception:
+            if uri.startswith("daos://"):
+                raise
             yield ListObjectResult([])
 
 

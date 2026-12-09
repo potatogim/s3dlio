@@ -282,6 +282,7 @@ pub enum Scheme {
     S3,
     Azure,
     Gcs,
+    Daos,
     Unknown,
 }
 /// Object properties for metadata update operations
@@ -355,6 +356,8 @@ pub fn infer_scheme(uri: &str) -> Scheme {
         Scheme::Direct
     } else if uri.starts_with("s3://") {
         Scheme::S3
+    } else if uri.starts_with("daos://") {
+        Scheme::Daos
     } else if uri.starts_with("az://") || is_azure_blob_host(uri) {
         Scheme::Azure
     } else if uri.starts_with("gs://") || uri.starts_with("gcs://") {
@@ -371,6 +374,7 @@ fn provider_for_uri(uri: &str) -> &'static str {
         Scheme::S3 => "s3",
         Scheme::Azure => "az",
         Scheme::Gcs => "gs",
+        Scheme::Daos => "daos",
         Scheme::File => "file",
         Scheme::Direct => "direct",
         Scheme::Unknown => "unknown",
@@ -379,7 +383,7 @@ fn provider_for_uri(uri: &str) -> &'static str {
 
 /// The error the default [`ObjectStore::get_into`] and [`ObjectStore::head`] return: kind
 /// [`ObjectErrorKind::Unsupported`], attached over a plain description.
-fn unsupported_operation(uri: &str, operation: &str) -> anyhow::Error {
+pub(crate) fn unsupported_operation(uri: &str, operation: &str) -> anyhow::Error {
     crate::object_error::attach_object_error(
         anyhow!("this store does not implement {operation}"),
         crate::object_error::ObjectErrorKind::Unsupported,
@@ -4832,6 +4836,20 @@ pub(crate) fn ensure_s3_uris_share_first_uris_server(uris: &[String]) -> Result<
 #[cfg(test)]
 pub(crate) static ENDPOINT_TLS_PORTS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Construct the adapter without loading or connecting to DAOS. The read calls
+/// acquire their own read-only mounts after explicit process initialization.
+fn daos_store_for_uri(uri: &str) -> Result<Box<dyn ObjectStore>> {
+    crate::daos_uri::DaosUri::parse(uri)?;
+    #[cfg(feature = "backend-daos")]
+    {
+        Ok(Box::new(crate::daos_store::DaosObjectStore::new()))
+    }
+    #[cfg(not(feature = "backend-daos"))]
+    {
+        bail!("DAOS backend is not enabled in this build. Rebuild with feature 'backend-daos'.")
+    }
+}
+
 pub fn store_for_uri(uri: &str) -> Result<Box<dyn ObjectStore>> {
     store_for_uri_with_logger(uri, None)
 }
@@ -4947,6 +4965,9 @@ where
 /// `az://acct/container/`, `gs://bucket/`). Keys that merely look odd (`dir/`, `//k`) are keys.
 #[cfg(any(test, feature = "extension-module"))]
 fn require_object_key(uri: &str) -> Result<()> {
+    if uri.starts_with("daos://") {
+        return crate::daos_uri::DaosUri::parse(uri)?.require_file();
+    }
     let Some((scheme, rest)) = uri.split_once("://") else {
         return Ok(()); // not a URL: left to the store's own parser
     };
@@ -5072,6 +5093,7 @@ pub fn store_for_uri_with_logger(
                 bail!("GCS backend is not enabled in this build. Rebuild with feature 'backend-gcs' or 'full-backends'.")
             }
         }
+        Scheme::Daos => daos_store_for_uri(uri)?,
         Scheme::Unknown => bail!("Unable to infer backend from URI: {uri}"),
     };
 
@@ -5156,6 +5178,7 @@ pub fn store_for_uri_with_config_and_logger(
                 bail!("GCS backend is not enabled in this build. Rebuild with feature 'backend-gcs' or 'full-backends'.")
             }
         }
+        (Scheme::Daos, _) => daos_store_for_uri(uri)?,
         (Scheme::Unknown, _) => bail!("Unable to infer backend from URI: {uri}"),
     };
 
@@ -5211,6 +5234,7 @@ pub fn direct_io_store_for_uri_with_logger(
                 bail!("GCS backend is not enabled in this build. Rebuild with feature 'backend-gcs' or 'full-backends'.")
             }
         }
+        Scheme::Daos => daos_store_for_uri(uri)?,
         Scheme::Unknown => bail!("Unable to infer backend from URI: {uri}"),
     };
 
@@ -5266,6 +5290,7 @@ pub fn high_performance_store_for_uri_with_logger(
                 bail!("GCS backend is not enabled in this build. Rebuild with feature 'backend-gcs' or 'full-backends'.")
             }
         }
+        Scheme::Daos => daos_store_for_uri(uri)?,
         Scheme::Unknown => bail!("Unable to infer backend from URI: {uri}"),
     };
 
@@ -5374,6 +5399,7 @@ pub fn store_for_uri_with_high_performance_cloud_and_logger(
                 bail!("GCS backend is not enabled in this build. Rebuild with feature 'backend-gcs' or 'full-backends'.")
             }
         }
+        Scheme::Daos => daos_store_for_uri(uri)?,
         Scheme::Unknown => bail!("Unable to infer backend from URI: {uri}"),
     };
 

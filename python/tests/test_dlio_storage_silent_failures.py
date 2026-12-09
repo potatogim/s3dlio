@@ -131,6 +131,30 @@ def _make_torch_storage():
     return object.__new__(s3_torch_storage.S3PyTorchConnectorStorage)
 
 
+@pytest.mark.parametrize("make", [_make_storage, _make_torch_storage])
+def test_daos_node_type_including_empty_directories(make):
+    store = make()
+    root = "daos://Pool/Cont"
+    directory = root + "/empty/"
+    file = root + "/data?#1"
+    children = {
+        root + "/": [directory, file],
+        directory: [],
+        file: [file],
+        root + "/missing": [],
+    }
+    types = s3_torch_storage.MetadataType
+    with mock.patch.object(s3dlio, "list", side_effect=children.__getitem__):
+        assert store.get_node(file) == types.FILE
+        assert store.get_node(directory) == types.DIRECTORY
+        assert store.get_node(root + "/missing") is None
+    with mock.patch.object(s3dlio, "list", return_value=[]):
+        assert store.get_node(root) == types.DIRECTORY
+    with mock.patch.object(s3dlio, "list", side_effect=PermissionDenied):
+        with pytest.raises(PermissionDenied):
+            store.get_node(directory)
+
+
 # ----------------------------------------------------------------------
 # C1 (bug 3.3): walk_node must propagate, not swallow-and-return-[]
 # ----------------------------------------------------------------------

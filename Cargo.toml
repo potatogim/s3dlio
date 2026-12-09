@@ -174,6 +174,12 @@ core_affinity = { version = "0.8", optional = true }    # Thread pinning to CPU 
 console-subscriber = { version = "0.4", optional = true }
 pprof             = { version = "0.15", features = ["flamegraph"], optional = true }
 
+# rust-daos builds on Unix and loads libdfs at runtime on 64-bit glibc Linux.
+[target.'cfg(unix)'.dependencies]
+daos = { version = "0.1.1", optional = true }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))'.dev-dependencies]
+daos = { version = "0.1.1", features = ["mock"] }
 
 [dev-dependencies]
 tokio         = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
@@ -219,6 +225,7 @@ default = ["s3", "native-backends", "thread-pinning", "backend-aws"]
 s3 = []
 native-backends = []                    # Current AWS/Azure implementations -- mutually exclusive with arrow-backend, see note above
 backend-aws = []
+backend-daos = ["native-backends", "dep:daos"]
 backend-azure = ["dep:azure_core", "dep:azure_identity", "dep:azure_storage_blob"]
 azure-client-certificate = ["backend-azure", "azure_identity/client_certificate"]  # client-certificate credential for Azure; links OpenSSL (not in full-backends / the default wheel)
 backend-gcs = ["dep:google-cloud-storage", "dep:google-cloud-gax", "dep:google-cloud-gax-internal", "dep:google-cloud-auth"]

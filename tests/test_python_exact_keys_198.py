@@ -549,6 +549,7 @@ def test_dlio_torch_walk_node_lists_the_exact_prefix(
         ("az://acct/cont//k", "acct/cont", "/k"),
         ("az://acct/cont/a//b", "acct/cont", "a//b"),
         ("az://acct/cont/x", "acct/cont", "x"),
+        ("daos://Pool/Cont/dir/file?#1", "daos://Pool/Cont", "dir/file?#1"),
     ],
 )
 def test_compat_s3item_reports_the_exact_key(fake_torch_in_process, uri, bucket, key):
@@ -556,6 +557,32 @@ def test_compat_s3item_reports_the_exact_key(fake_torch_in_process, uri, bucket,
 
     item = S3Item(uri, b"")
     assert (item.bucket, item.key) == (bucket, key)
+
+
+def test_compat_client_preserves_full_daos_read_uri(fake_torch_in_process, monkeypatch):
+    import s3dlio.compat.s3torchconnector as stc
+
+    prefix = "daos://Pool/Cont/data/"
+    uri = prefix + "shard"
+    client = stc.S3Client()
+    monkeypatch.setattr(stc._core, "get", lambda request: request)
+    assert client.get_object("unused", uri).read() == uri
+    item = stc.S3Item(uri, b"value")
+    assert client.get_object(item.bucket, item.key).read() == uri
+    with pytest.raises(stc._core.UnsupportedOperationError, match="read-only"):
+        client.put_object(item.bucket, item.key)
+    monkeypatch.setattr(stc._core, "list", lambda request, recursive: [request])
+    (page,) = client.list_objects("unused", prefix)
+    assert page.object_info[0].key == prefix
+    (page,) = client.list_objects(item.bucket, "data/")
+    assert page.object_info[0].key == prefix
+
+    def unavailable(request, recursive):
+        raise RuntimeError("DAOS client is unavailable")
+
+    monkeypatch.setattr(stc._core, "list", unavailable)
+    with pytest.raises(RuntimeError, match="DAOS client is unavailable"):
+        list(client.list_objects("unused", prefix))
 
 
 def test_compat_s3item_matches_the_upstream_parse_s3_uri_contract(

@@ -1,7 +1,7 @@
 """
 PyTorch wrappers that stream bytes from the Rust ObjectStore DataLoader.
 
-Supports all URI schemes: file://, s3://, az://, gs://, direct://
+Supports file://, s3://, az://, gs://, direct:// and optional daos:// reads.
 
 Notes
 -----
@@ -152,7 +152,7 @@ class _AsyncBytesSource:
     def __init__(self, uri: str, opts: Dict[str, Any]):
         self._uri = uri
         self._opts = opts
-        self._q: "queue.Queue[Optional[bytes]]" = queue.Queue(
+        self._q: queue.Queue[bytes | BaseException | None] = queue.Queue(
             max(32, 2 * opts.get("prefetch", 8) * max(1, opts.get("batch_size", 1)))
         )
         self._thread: Optional[threading.Thread] = None
@@ -160,25 +160,19 @@ class _AsyncBytesSource:
     def start(self) -> "_AsyncBytesSource":
         def runner():
             async def run():
-                # Use the new generic create_async_loader function
                 loader = _core.create_async_loader(self._uri, self._opts)
-                try:
-                    async for batch in loader:  # batch: list of BytesView
-                        for b in batch:
-                            self._q.put(b, block=True)
-                finally:
-                    # Signal end of stream
-                    self._q.put(None)
+                async for batch in loader:  # batch: list of BytesView
+                    for b in batch:
+                        self._q.put(b, block=True)
 
-            loop = asyncio.new_event_loop()
             try:
-                asyncio.set_event_loop(loop)
-                loop.run_until_complete(run())
-            finally:
-                try:
-                    loop.close()
-                except Exception:
-                    pass
+                asyncio.run(run())
+            except BaseException as exc:
+                # The consumer may already be waiting when DAOS refuses a forked
+                # worker or opening a dataset fails. Deliver the original error.
+                self._q.put(exc)
+            else:
+                self._q.put(None)
 
         t = threading.Thread(target=runner, daemon=True)
         t.start()
@@ -190,6 +184,8 @@ class _AsyncBytesSource:
             item = self._q.get()
             if item is None:
                 break
+            if isinstance(item, BaseException):
+                raise item
             yield item
 
     def join(self, timeout: Optional[float] = None):
@@ -201,7 +197,7 @@ class ObjectStoreIterableDataset(IterableDataset):
     """
     Stream objects as 1D uint8 tensors (or bytes/reader) via the Rust ObjectStore DataLoader.
 
-    Supports all URI schemes: file://, s3://, az://, gs://, direct://
+    Supports file://, s3://, az://, gs://, direct:// and optional daos:// reads.
 
     Usage
     -----
@@ -340,7 +336,7 @@ class ObjectStoreMapDataset(Dataset):
     """
     Map-style Dataset over objects under a URI prefix.
 
-    Supports all URI schemes: file://, s3://, az://, gs://, direct://
+    Supports file://, s3://, az://, gs://, direct:// and optional daos:// reads.
 
     Yields:
       return_type = "tensor" -> torch.Tensor([L], dtype=uint8)
@@ -376,12 +372,15 @@ class ObjectStoreMapDataset(Dataset):
         self._return_type = rt
 
         # Use the generic Rust dataset - works with any URI scheme
-        self._core_ds = _core.create_dataset(uri, self._opts)
-        self._keys: Sequence[str] = self._core_ds.keys()
+        # A spawn worker needs only serializable metadata. Each fetch below uses
+        # that process's client, so retaining this native dataset would both keep
+        # the parent's store alive and prevent pickling the wrapper.
+        core_ds = _core.create_dataset(uri, self._opts)
+        self._keys: Sequence[str] = core_ds.keys()
         # The URI that fetches each listed item, built by the dataset from the root it
         # parsed (scheme, server, bucket/container): Python never rebuilds a URI from
         # the dataset URI and a key, which is how `dir/dir/x` happened (#223).
-        self._uris: Sequence[str] = self._core_ds.uris()
+        self._uris: Sequence[str] = core_ds.uris()
 
     @classmethod
     def from_prefix(cls, uri: str, **kwargs) -> "ObjectStoreMapDataset":

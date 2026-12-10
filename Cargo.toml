@@ -176,11 +176,11 @@ pprof             = { version = "0.15", features = ["flamegraph"], optional = tr
 
 # rust-daos builds on Unix and loads libdfs at runtime on 64-bit glibc Linux.
 [target.'cfg(unix)'.dependencies]
-# Paired checkout until rust-daos releases balanced mounts and Dfs::rename.
-daos = { path = "../rust-daos", optional = true }
+# Pin the balanced mount and transactional rename APIs until their next release.
+daos = { git = "https://github.com/potatogim/rust-daos.git", rev = "299fd8bfe3dd15f6df020e9e3e659e20dafef0b9", optional = true }
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))'.dev-dependencies]
-daos = { path = "../rust-daos", features = ["mock"] }
+daos = { git = "https://github.com/potatogim/rust-daos.git", rev = "299fd8bfe3dd15f6df020e9e3e659e20dafef0b9", features = ["mock"] }
 
 [dev-dependencies]
 tokio         = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }

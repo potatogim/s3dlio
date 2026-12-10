@@ -255,7 +255,7 @@ s3dlio provides unified storage operations across all backends with consistent U
 
 ### Read, write and delete DAOS files
 
-Build on 64-bit glibc Linux with the accompanying patched `rust-daos` checkout beside `s3dlio` (`../rust-daos`). The dependency supplies transactional file rename and balanced mounts. s3dlio uses the `daos` Rust crate to load the DAOS client libraries at runtime. The client machine needs `daos-client`, a running `daos_agent`, and access to the pool and POSIX container. Uploads and deletes require write permission. Set `RUST_DAOS_LIBDFS` if `libdfs.so` is outside the loader's search path.
+Build on 64-bit glibc Linux. Cargo fetches the pinned `rust-daos` revision with balanced mounts and transactional file rename. s3dlio uses the `daos` Rust crate to load the DAOS client libraries at runtime. The client machine needs `daos-client`, a running `daos_agent`, and access to the pool and POSIX container. Uploads and deletes require write permission. Set `RUST_DAOS_LIBDFS` if `libdfs.so` is outside the loader's search path.
 
 ```sh
 cargo build --release --locked --bin s3-cli --features backend-daos

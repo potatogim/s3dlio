@@ -1602,6 +1602,7 @@ dependencies = [
 [[package]]
 name = "daos"
 version = "0.1.1"
+source = "git+https://github.com/potatogim/rust-daos.git?rev=299fd8bfe3dd15f6df020e9e3e659e20dafef0b9#299fd8bfe3dd15f6df020e9e3e659e20dafef0b9"
 dependencies = [
  "libc",
  "libloading",

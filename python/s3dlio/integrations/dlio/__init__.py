@@ -51,6 +51,21 @@ def _daos_node_type(uri):
     return MetadataType.DIRECTORY if path + "/" in s3dlio.list(parent + "/") else None
 
 
+def _delete_storage_node(uri):
+    """Unlink an exact file, or remove an empty DFS directory."""
+    import s3dlio
+
+    if uri.startswith("daos://") and uri.endswith("/"):
+        s3dlio.rmdir(uri)
+        return
+    try:
+        s3dlio.delete(uri)
+    except IsADirectoryError:
+        if not uri.startswith("daos://"):
+            raise
+        s3dlio.rmdir(uri)
+
+
 # =============================================================================
 # Option 1: New storage type 's3dlio' (recommended)
 # =============================================================================

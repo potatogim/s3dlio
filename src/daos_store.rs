@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! Read-only access to DAOS POSIX containers through rust-daos's blocking DFS API.
+//! Access to existing DAOS POSIX containers through rust-daos's blocking DFS API.
 
-use crate::daos_uri::DaosUri;
+use crate::daos_uri::{is_staging_name, DaosUri};
+use crate::daos_writer::DaosWriter;
 use crate::fork_guard::{ForkCell, ForkedObject, Guarded};
 use crate::object_error::{attach_object_error, ObjectError, ObjectErrorKind};
 use crate::object_store::{
@@ -25,13 +26,17 @@ static IO_SLOTS: ForkCell<Semaphore> = ForkCell::new();
 const MAX_BLOCKING_CALLS: usize = 32;
 const LIST_PAGE_SIZE: usize = 64;
 
+pub(crate) async fn io_permit() -> Result<tokio::sync::SemaphorePermit<'static>> {
+    Ok(IO_SLOTS
+        .get_or_init(|| Semaphore::new(MAX_BLOCKING_CALLS))
+        .acquire()
+        .await?)
+}
+
 async fn blocking<T: Send + 'static>(
     job: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let permit = IO_SLOTS
-        .get_or_init(|| Semaphore::new(MAX_BLOCKING_CALLS))
-        .acquire()
-        .await?;
+    let permit = io_permit().await?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         job()
@@ -40,7 +45,7 @@ async fn blocking<T: Send + 'static>(
     .context("DAOS blocking task failed")?
 }
 
-fn dfs_error(err: daos::Error) -> anyhow::Error {
+pub(crate) fn dfs_error(err: daos::Error) -> anyhow::Error {
     use std::io::ErrorKind;
     let kind = match &err {
         daos::Error::ShortRead { wanted, got, .. } => ObjectErrorKind::LengthMismatch {
@@ -49,7 +54,9 @@ fn dfs_error(err: daos::Error) -> anyhow::Error {
         },
         _ => match err.kind() {
             ErrorKind::NotFound | ErrorKind::NotADirectory => ObjectErrorKind::NotFound,
-            ErrorKind::PermissionDenied => ObjectErrorKind::Forbidden,
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
+                ObjectErrorKind::Forbidden
+            }
             ErrorKind::Unsupported => ObjectErrorKind::Unsupported,
             ErrorKind::WouldBlock | ErrorKind::ResourceBusy => ObjectErrorKind::Throttled,
             ErrorKind::TimedOut
@@ -91,11 +98,38 @@ fn file_metadata(md: Metadata) -> Result<Metadata> {
     }
 }
 
-/// Retain the most recently used mount for sequential reads. Cloned stores share this entry.
-/// Requests for other pools/containers select their own mount, even within the same batch.
+// An absent entry in an already-mounted container is a successful removal.
+// Keep mount errors (including a missing container) outside this conversion.
+fn removal_result(result: daos::Result<()>) -> Result<()> {
+    match result {
+        // For an exact file delete, a non-directory ancestor also means the
+        // named file cannot exist (the same rule as Dfs::try_metadata).
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => Ok(()),
+        Err(err) if err.raw_os_error() == Some(libc::EISDIR) => {
+            let error =
+                anyhow::Error::new(std::io::Error::from_raw_os_error(libc::EISDIR)).context(err);
+            Err(attach_object_error(
+                error,
+                ObjectErrorKind::Other,
+                "daos",
+                "exact delete requires a file",
+            ))
+        }
+        result => result.map_err(dfs_error),
+    }
+}
+
+#[derive(Default)]
+struct Mounts {
+    read: Option<Dfs>,
+    write: Option<Dfs>,
+}
+
+/// Retain one mount per access mode. A reader needs only read permissions, including after
+/// another caller has used this store to write to a different container.
 #[derive(Clone)]
 pub struct DaosObjectStore {
-    mount: Arc<Guarded<Mutex<Option<Dfs>>>>,
+    mount: Arc<Guarded<Mutex<Mounts>>>,
     #[cfg(test)]
     mock: Option<Arc<daos::mock::MemDfs>>,
 }
@@ -110,7 +144,7 @@ impl DaosObjectStore {
     /// Construct without loading the DAOS client or contacting the cluster.
     pub fn new() -> Self {
         Self {
-            mount: Arc::new(Guarded::new(Mutex::new(None))),
+            mount: Arc::new(Guarded::new(Mutex::new(Mounts::default()))),
             #[cfg(test)]
             mock: None,
         }
@@ -125,12 +159,17 @@ impl DaosObjectStore {
     }
 
     fn connect(&self, options: ConnectOptions) -> Result<Dfs> {
-        let mut cached = self
+        let mut mounts = self
             .mount
             .get()
             .map_err(fork_error)?
             .lock()
             .map_err(|_| anyhow::anyhow!("DAOS mount cache lock was poisoned"))?;
+        let cached = if options.read_only {
+            &mut mounts.read
+        } else {
+            &mut mounts.write
+        };
         if let Some(dfs) = cached.as_ref() {
             if dfs.pool() == options.pool && dfs.container() == options.container {
                 return Ok(dfs.clone());
@@ -169,6 +208,25 @@ impl DaosObjectStore {
         require_file: bool,
         operation: impl FnOnce(Dfs, String) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.with_access(uri, require_file, true, operation).await
+    }
+
+    async fn with_path_mut<T: Send + 'static>(
+        &self,
+        uri: &str,
+        require_file: bool,
+        operation: impl FnOnce(Dfs, String) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.with_access(uri, require_file, false, operation).await
+    }
+
+    async fn with_access<T: Send + 'static>(
+        &self,
+        uri: &str,
+        require_file: bool,
+        read_only: bool,
+        operation: impl FnOnce(Dfs, String) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         self.mount.get().map_err(fork_error)?;
         let uri = DaosUri::parse(uri)?;
         if require_file {
@@ -181,7 +239,12 @@ impl DaosObjectStore {
                 )
             })?;
         }
-        let options = ConnectOptions::new(uri.pool, uri.container).read_only(true);
+        // A directory may move while this store lives. Re-resolve its path for each
+        // operation instead of reusing a handle to the directory at its old location.
+        let options = ConnectOptions::new(uri.pool, uri.container)
+            .read_only(read_only)
+            .balanced(true)
+            .dir_cache_capacity(0);
         let path = uri.path.to_owned();
         let store = self.clone();
         blocking(move || operation(store.connect(options)?, path)).await
@@ -221,6 +284,34 @@ fn read_bytes(
     Ok(Bytes::from(bytes))
 }
 
+// Reads and writes share one scratch buffer regardless of the size of the source file.
+fn copy_bytes(
+    size: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> Result<usize>,
+    mut write: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut buffer = vec![0; size.min(1024 * 1024) as usize];
+    let mut offset = 0;
+    while offset < size {
+        let len = (size - offset).min(buffer.len() as u64) as usize;
+        let n = read(&mut buffer[..len], offset)?;
+        if n == 0 {
+            return Err(ObjectError::new(
+                ObjectErrorKind::LengthMismatch {
+                    expected: size,
+                    actual: Some(offset),
+                },
+                "daos",
+                "source file ended during copy",
+            )
+            .into());
+        }
+        write(&buffer[..n])?;
+        offset += n as u64;
+    }
+    Ok(())
+}
+
 struct Listing {
     dfs: Dfs,
     dirs: Vec<ReadDir>,
@@ -242,10 +333,13 @@ impl Listing {
                 continue;
             };
             let entry = entry.map_err(dfs_error)?;
-            anyhow::ensure!(
-                entry.file_name().to_str().is_some(),
-                "DAOS entry name is not UTF-8"
-            );
+            let name = entry
+                .file_name()
+                .to_str()
+                .context("DAOS entry name is not UTF-8")?;
+            if is_staging_name(name) {
+                continue;
+            }
             let path = entry.path();
             let Some(md) = self.dfs.try_metadata(&path).map_err(dfs_error)? else {
                 continue;
@@ -365,30 +459,106 @@ impl ObjectStore for DaosObjectStore {
         })
     }
 
-    async fn put(&self, uri: &str, _: Bytes) -> Result<()> {
-        Err(unsupported_operation(uri, "put"))
+    async fn put(&self, uri: &str, data: Bytes) -> Result<()> {
+        self.put_multipart(uri, data, None).await
     }
-    async fn put_multipart(&self, uri: &str, _: Bytes, _: Option<usize>) -> Result<()> {
-        Err(unsupported_operation(uri, "put_multipart"))
+    async fn put_multipart(&self, uri: &str, data: Bytes, part_size: Option<usize>) -> Result<()> {
+        let writer = self
+            .with_path_mut(uri, true, move |dfs, path| {
+                crate::daos_writer::stage(dfs, path, data, part_size)
+            })
+            .await?;
+        // A dropped future during staging can only discard the unpublished writer.
+        Box::new(writer).finalize().await
     }
     async fn get_writer(&self, uri: &str) -> Result<Box<dyn ObjectWriter>> {
-        Err(unsupported_operation(uri, "get_writer"))
+        self.get_writer_with_compression(uri, CompressionConfig::None)
+            .await
     }
     async fn get_writer_with_compression(
         &self,
         uri: &str,
-        _: CompressionConfig,
+        compression: CompressionConfig,
     ) -> Result<Box<dyn ObjectWriter>> {
-        Err(unsupported_operation(uri, "get_writer_with_compression"))
+        let writer = self
+            .with_path_mut(uri, true, move |dfs, path| {
+                DaosWriter::create(dfs, path, compression)
+            })
+            .await?;
+        Ok(Box::new(writer))
     }
     async fn delete(&self, uri: &str) -> Result<()> {
-        Err(unsupported_operation(uri, "delete"))
+        self.with_path_mut(uri, true, |dfs, path| {
+            removal_result(dfs.remove_file(&path))
+        })
+        .await
     }
-    async fn delete_batch(&self, _: &[String]) -> Result<()> {
-        Err(unsupported_operation("daos://", "delete_batch"))
+
+    async fn delete_batch(&self, uris: &[String]) -> Result<()> {
+        use crate::delete_batch_plan::{aggregate_failures, group_uris_by_bucket, GroupFailure};
+
+        let groups = group_uris_by_bucket(uris, |uri| {
+            let parsed = DaosUri::parse(uri)?;
+            parsed.require_file()?;
+            Ok((
+                format!("daos://{}/{}", parsed.pool, parsed.container),
+                parsed.path.to_owned(),
+            ))
+        })?;
+        let mut failures = Vec::new();
+        for group in groups {
+            let mut failed_group = None;
+            for uri in group.uris {
+                if let Err(error) = self.delete(&uri).await {
+                    failed_group
+                        .get_or_insert_with(|| GroupFailure {
+                            target: group.target.clone(),
+                            uris: Vec::new(),
+                            error,
+                        })
+                        .uris
+                        .push(uri);
+                }
+            }
+            failures.extend(failed_group);
+        }
+        aggregate_failures(uris.len(), failures)
     }
+
+    fn list_objects_with_prefix<'a>(
+        &'a self,
+        uri: &'a str,
+    ) -> Pin<Box<dyn Stream<Item = Result<String>> + Send + 'a>> {
+        Box::pin(async_stream::try_stream! {
+            if !uri.ends_with('/') {
+                Err(anyhow::anyhow!("recursive listing of '{uri}' requires a trailing '/'"))?;
+            }
+            let mut dirs = vec![uri.to_owned()];
+            while let Some(dir) = dirs.pop() {
+                // Deletion can start as soon as we yield a URI. Finish this directory's DFS
+                // cursor first so removing earlier entries cannot invalidate its next page.
+                // A DFS stat identifies a symlink itself, so list() never recurses through it.
+                for child in self.list(&dir, false).await? {
+                    if child.ends_with('/') {
+                        dirs.push(child);
+                    } else {
+                        yield child;
+                    }
+                }
+            }
+        })
+    }
+
     async fn delete_prefix(&self, uri: &str) -> Result<()> {
-        Err(unsupported_operation(uri, "delete_prefix"))
+        let mut prefix = uri.to_owned();
+        if !prefix.ends_with('/') {
+            prefix.push('/');
+        }
+        let mut files = self.list_objects_with_prefix(&prefix);
+        while let Some(file) = files.try_next().await? {
+            self.delete(&file).await?;
+        }
+        Ok(())
     }
     async fn create_container(&self, _: &str) -> Result<()> {
         Err(unsupported_operation("daos://", "create_container"))
@@ -396,17 +566,75 @@ impl ObjectStore for DaosObjectStore {
     async fn delete_container(&self, _: &str) -> Result<()> {
         Err(unsupported_operation("daos://", "delete_container"))
     }
-    async fn copy(&self, _: &str, dst: &str) -> Result<()> {
-        Err(unsupported_operation(dst, "copy"))
+    fn has_native_copy(&self) -> bool {
+        true
     }
-    async fn rename(&self, src: &str, _: &str) -> Result<()> {
-        Err(unsupported_operation(src, "rename"))
+
+    async fn copy(&self, src: &str, dst: &str) -> Result<()> {
+        DaosUri::parse(dst)?.require_file()?;
+        let source = self
+            .with_path(src, true, |dfs, path| dfs.open(&path).map_err(dfs_error))
+            .await?;
+        let writer = self
+            .with_path_mut(dst, true, move |dfs, path| {
+                let size = source.size().map_err(dfs_error)?;
+                let mut writer = DaosWriter::create(dfs, path, CompressionConfig::None)?;
+                copy_bytes(
+                    size,
+                    |buf, pos| source.read_at(buf, pos).map_err(dfs_error),
+                    |buf| writer.write_slice(buf),
+                )?;
+                source.close().map_err(dfs_error)?;
+                Ok(writer)
+            })
+            .await?;
+        Box::new(writer).finalize().await
+    }
+
+    fn has_native_rename(&self) -> bool {
+        true
+    }
+
+    async fn rename(&self, src: &str, dst: &str) -> Result<()> {
+        let from = DaosUri::parse(src)?;
+        let to = DaosUri::parse(dst)?;
+        to.require_file()?;
+        anyhow::ensure!(
+            (from.pool, from.container) == (to.pool, to.container),
+            "DAOS rename requires both URIs to name the same pool and container"
+        );
+        let dst_path = to.path.to_owned();
+        self.with_path_mut(src, true, move |dfs, path| {
+            dfs.rename(&path, &dst_path).map_err(dfs_error)
+        })
+        .await
     }
     async fn mkdir(&self, uri: &str) -> Result<()> {
-        Err(unsupported_operation(uri, "mkdir"))
+        self.with_path_mut(uri, false, |dfs, path| {
+            dfs.create_dir_all(&path).map_err(dfs_error)
+        })
+        .await
     }
-    async fn rmdir(&self, uri: &str, _: bool) -> Result<()> {
-        Err(unsupported_operation(uri, "rmdir"))
+
+    async fn rmdir(&self, uri: &str, recursive: bool) -> Result<()> {
+        self.with_path_mut(uri, false, move |dfs, path| {
+            anyhow::ensure!(path != "/", "cannot remove the DAOS container root");
+            let result = if recursive {
+                dfs.remove_dir_all(&path)
+            } else {
+                dfs.remove_dir(&path)
+            };
+            match result {
+                Err(err) if err.raw_os_error() == Some(libc::ENOTDIR) => Err(attach_object_error(
+                    err.into(),
+                    ObjectErrorKind::Other,
+                    "daos",
+                    "rmdir target is not a directory",
+                )),
+                result => removal_result(result),
+            }
+        })
+        .await
     }
     async fn update_metadata(&self, uri: &str, _: &HashMap<String, String>) -> Result<()> {
         Err(unsupported_operation(uri, "update_metadata"))
@@ -425,10 +653,94 @@ mod tests {
 
     fn fixture() -> (Arc<MemDfs>, Dfs, DaosObjectStore) {
         let mem = Arc::new(MemDfs::new());
-        let dfs =
-            Dfs::connect_mock_with(mem.clone(), &ConnectOptions::new("Pool", "Data")).unwrap();
+        let dfs = Dfs::connect_mock_with(
+            mem.clone(),
+            &ConnectOptions::new("Pool", "Data").balanced(true),
+        )
+        .unwrap();
         let store = DaosObjectStore::with_mock(mem.clone());
         (mem, dfs, store)
+    }
+
+    #[tokio::test]
+    async fn delete_batch_validates_all_names_and_retains_per_container_failures() {
+        let (mem, dfs, store) = fixture();
+        let keep = "daos://Pool/Data/keep";
+        dfs.write("/keep", b"a").unwrap();
+        let invalid = [
+            keep.to_owned(),
+            "daos://Pool/Data/".into(),
+            "file:///x".into(),
+        ];
+        let err = store.delete_batch(&invalid).await.unwrap_err().to_string();
+        assert!(err.contains("daos://Pool/Data/") && err.contains("file:///x"));
+        assert_eq!(mem.calls("dfs_remove"), 0);
+        assert!(dfs.exists("/keep").unwrap());
+        store.delete("daos://Pool/Data/keep/absent").await.unwrap();
+
+        let missing = "daos://Pool/missing/file";
+        let err = store
+            .delete_batch(&[missing.into(), keep.into()])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(missing));
+        assert!(err.downcast_ref::<daos::Error>().unwrap().is_not_found());
+        assert!(!crate::delete_contract::is_not_found(&err));
+        assert!(!dfs.exists("/keep").unwrap());
+        store.delete(keep).await.unwrap();
+        mem.fail_next("dfs_remove", libc::EACCES);
+        dfs.write("/keep", b"a").unwrap();
+        let err = store.delete(keep).await.unwrap_err();
+        assert_eq!(object_error(&err).unwrap().kind, ObjectErrorKind::Forbidden);
+        assert!(dfs.exists("/keep").unwrap());
+    }
+
+    #[tokio::test]
+    async fn directory_deletion_respects_type_root_and_recursive_flag() {
+        let (_, dfs, store) = fixture();
+        let dir = "daos://Pool/Data/a/b/";
+        store.mkdir(dir).await.unwrap();
+        store.mkdir(dir).await.unwrap();
+        dfs.write("/a/b/data", b"x").unwrap();
+        let err = store.delete("daos://Pool/Data/a/b").await.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::IsADirectory
+        );
+        assert!(store.rmdir(dir, false).await.is_err());
+        assert!(store
+            .rmdir("daos://Pool/Data/a/b/data", true)
+            .await
+            .is_err());
+        assert!(store.rmdir("daos://Pool/Data/", true).await.is_err());
+        assert!(dfs.exists("/a/b/data").unwrap());
+        store.rmdir(dir, true).await.unwrap();
+        store.rmdir(dir, false).await.unwrap();
+        store.rmdir("daos://Pool/Data/a", false).await.unwrap();
+        assert!(!dfs.exists("/a").unwrap());
+    }
+
+    #[tokio::test]
+    async fn deleting_a_prefix_retains_siblings_and_covers_multiple_dfs_pages() {
+        let (_, dfs, store) = fixture();
+        for i in 0..1030 {
+            dfs.write(&format!("/train/{i:04}"), b"").unwrap();
+        }
+        dfs.write("/train/nested/file", b"x").unwrap();
+        dfs.write("/train.bak", b"x").unwrap();
+        let in_progress = "/train/.s3dlio-stage-0123456789abcdef0123456789abcdef";
+        dfs.write(in_progress, b"unfinished").unwrap();
+        store.delete_prefix("daos://Pool/Data/train").await.unwrap();
+        assert!(store
+            .list("daos://Pool/Data/train/", true)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(dfs.exists("/train.bak").unwrap());
+        store.delete_prefix("daos://Pool/Data/").await.unwrap();
+        assert!(!dfs.exists("/train.bak").unwrap());
+        assert!(dfs.exists(in_progress).unwrap());
+        assert!(dfs.metadata("/").unwrap().is_dir());
     }
 
     #[test]
@@ -515,7 +827,7 @@ mod tests {
             assert!(store.head(&uri).await.unwrap().is_none());
             assert_eq!(mem.calls("daos_cont_open"), opens);
             let cached = store.mount.get().unwrap().lock().unwrap();
-            let mount = cached.as_ref().unwrap();
+            let mount = cached.read.as_ref().unwrap();
             assert!(mount.is_read_only());
             assert_eq!((mount.pool(), mount.container()), (pool, container));
         }
@@ -589,24 +901,120 @@ mod tests {
         );
     }
 
+    #[test]
+    fn copy_reuses_the_same_allocation_for_reads_and_writes() {
+        use std::cell::Cell;
+        let ptr = Cell::new(std::ptr::null());
+        let mut written = 0;
+        let size = 2 * 1024 * 1024 + 17;
+        copy_bytes(
+            size,
+            |buf, pos| {
+                if pos == 0 {
+                    ptr.set(buf.as_ptr());
+                }
+                assert_eq!(ptr.get(), buf.as_ptr());
+                Ok(buf.len().min(8191))
+            },
+            |buf| {
+                assert_eq!(buf.as_ptr(), ptr.get());
+                written += buf.len();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(written as u64, size);
+        let err = copy_bytes(1, |_, _| Ok(0), |_| unreachable!()).unwrap_err();
+        assert_eq!(
+            object_error(&err).unwrap().kind,
+            ObjectErrorKind::LengthMismatch {
+                expected: 1,
+                actual: Some(0)
+            }
+        );
+    }
+
     #[tokio::test]
-    async fn mutations_fail_before_mounting_or_reading() {
+    async fn staged_writes_are_private_and_mounts_retain_their_access_mode() {
+        let (mem, dfs, store) = fixture();
+        let uri = "daos://Pool/Data/checkpoint";
+        dfs.write("/checkpoint", b"old").unwrap();
+        assert_eq!(store.get(uri).await.unwrap(), "old");
+        let mut writer = store.get_writer(uri).await.unwrap();
+        writer.write_chunk(b"partial").await.unwrap();
+        let opens = mem.calls("daos_cont_open");
+        assert_eq!(store.get(uri).await.unwrap(), "old");
+        assert_eq!(store.list("daos://Pool/Data/", true).await.unwrap(), [uri]);
+        writer.cancel().await.unwrap();
+        assert_eq!(store.get(uri).await.unwrap(), "old");
+        assert_eq!(dfs.read_dir("/").unwrap().count(), 1);
+        assert_eq!(opens, mem.calls("daos_cont_open"));
+        let mounts = store.mount.get().unwrap().lock().unwrap();
+        assert!(mounts.read.as_ref().unwrap().is_read_only());
+        assert!(!mounts.write.as_ref().unwrap().is_read_only());
+    }
+
+    #[tokio::test]
+    async fn put_copy_and_replace_use_the_open_mount_and_recover_after_move_failure() {
+        let (mem, dfs, store) = fixture();
+        let root = "daos://Pool/Data/";
+        let src = format!("{root}dir/shard");
+        let dst = format!("{root}another/copy");
+        store
+            .put(&src, Bytes::from_static(b"original"))
+            .await
+            .unwrap();
+        store.copy(&src, &dst).await.unwrap();
+        let opens = (
+            mem.calls("daos_pool_connect2"),
+            mem.calls("daos_cont_open"),
+            mem.calls("dfs_mount"),
+        );
+        let moves = mem.calls("dfs_move");
+        mem.fail_next("dfs_move", libc::EIO);
+        assert!(store
+            .put(&dst, Bytes::from_static(b"incomplete"))
+            .await
+            .is_err());
+        assert_eq!(store.get(&dst).await.unwrap(), "original");
+        assert_eq!(dfs.read_dir("/another").unwrap().count(), 1);
+        store
+            .put_multipart(&src, Bytes::from_static(b"replacement"), Some(3))
+            .await
+            .unwrap();
+        store.rename(&src, &dst).await.unwrap();
+        assert_eq!(store.get(&dst).await.unwrap(), "replacement");
+        assert!(!store.exists(&src).await.unwrap());
+        store.put(&dst, Bytes::new()).await.unwrap();
+        assert!(store.get(&dst).await.unwrap().is_empty());
+        assert_eq!(mem.calls("dfs_move") - moves, 4);
+        assert_eq!(
+            opens,
+            (
+                mem.calls("daos_pool_connect2"),
+                mem.calls("daos_cont_open"),
+                mem.calls("dfs_mount")
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_container_admin_and_cross_container_rename_before_mounting() {
         let (mem, _, store) = fixture();
         let before = mem.calls("dfs_mount");
         let src = "daos://Pool/Data/src";
-        let dst = "daos://Pool/Data/dst";
         for err in [
-            store.put(dst, Bytes::from_static(b"x")).await.unwrap_err(),
-            store.delete_batch(&[src.to_owned()]).await.unwrap_err(),
-            store.copy(src, dst).await.unwrap_err(),
-            store.rename(src, dst).await.unwrap_err(),
+            store.create_container("Pool/Data").await.unwrap_err(),
+            store.delete_container("Pool/Data").await.unwrap_err(),
         ] {
             assert_eq!(
                 object_error(&err).unwrap().kind,
                 ObjectErrorKind::Unsupported
             );
-            assert_eq!(object_error(&err).unwrap().provider, "daos");
         }
+        assert!(store.rename(src, "daos://Pool/Other/dst").await.is_err());
+        assert!(store.rename(src, "daos://Other/Data/dst").await.is_err());
+        assert!(store.get_writer("daos://Pool/Data/").await.is_err());
         assert_eq!(mem.calls("dfs_mount"), before);
     }
 }

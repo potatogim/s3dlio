@@ -4,6 +4,17 @@
 
 use anyhow::{bail, ensure, Context, Result};
 
+pub(crate) const STAGING_PREFIX: &str = ".s3dlio-stage-";
+
+pub(crate) fn is_staging_name(name: &str) -> bool {
+    name.strip_prefix(STAGING_PREFIX).is_some_and(|id| {
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    })
+}
+
 /// A DFS path inside one POSIX container. Labels preserve case and paths are
 /// literal UTF-8, as in DFS itself (no percent decoding or query parameters).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +53,10 @@ impl<'a> DaosUri<'a> {
         {
             bail!("DAOS paths cannot contain NUL, empty, '.' or '..' components");
         }
+        ensure!(
+            !path.split('/').any(is_staging_name),
+            "this DFS name is reserved for in-progress s3dlio writes"
+        );
         Ok(Self {
             pool,
             container,
@@ -85,6 +100,17 @@ mod tests {
             assert!(DaosUri::parse(uri).unwrap().require_file().is_err());
         }
         assert_eq!(DaosUri::parse("daos://Pool/Data").unwrap().path, "/");
+    }
+
+    #[test]
+    fn only_internal_staging_components_are_reserved() {
+        let stage = ".s3dlio-stage-0123456789abcdef0123456789abcdef";
+        for path in [stage.to_owned(), format!("{stage}/child")] {
+            assert!(DaosUri::parse(&format!("daos://p/c/{path}")).is_err());
+        }
+        for path in [".s3dlio-stage-history", ".hidden", &format!("{stage}.txt")] {
+            assert!(DaosUri::parse(&format!("daos://p/c/{path}")).is_ok());
+        }
     }
 
     #[test]

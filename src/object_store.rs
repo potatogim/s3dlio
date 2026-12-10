@@ -635,11 +635,11 @@ pub trait ObjectStore: Send + Sync {
     }
 
     /// `true` only when this store's [`ObjectStore::copy`] is a NATIVE operation of the
-    /// backend (a server-side copy, `copy_file_range`, ...) and not the trait default
+    /// backend (a server-side copy, a DFS read/write loop over open handles, ...) and not the trait default
     /// (a `get` followed by a `put` on this same store).
     ///
     /// A wrapper that records calls (`LoggedObjectStore`) needs to know: a native
-    /// operation is one call to the backend that no op name describes, so the wrapper
+    /// operation is handled by the backend using its own primitives, so the wrapper
     /// forwards it; the default is made of real `get` and `put` calls, which the
     /// wrapper must run over ITSELF so that each of them is recorded. A backend that
     /// overrides `copy` with a native operation must return `true` here.
@@ -914,7 +914,7 @@ pub trait ObjectStore: Send + Sync {
     /// Create a directory.
     ///
     /// **Backend behavior**:
-    /// - `file://`, `direct://`: creates the directory and any missing parents
+    /// - `file://`, `direct://`, `daos://`: creates the directory and any missing parents
     ///   (`create_dir_all`); an existing directory is success. `direct://` is the
     ///   `file://` behaviour -- O_DIRECT has no meaning for a directory.
     /// - `s3://`, `gs://`, `az://`: a **no-op**. An object store has no directories;
@@ -934,17 +934,17 @@ pub trait ObjectStore: Send + Sync {
     /// Remove a directory.
     ///
     /// **Backend behavior**:
-    /// - `file://`, `direct://`: `recursive == false` removes only an EMPTY directory
+    /// - `file://`, `direct://`, `daos://`: `recursive == false` removes only an EMPTY directory
     ///   (a non-empty one is an error and nothing is removed); `recursive == true`
-    ///   removes the whole tree. A missing directory is success. `direct://` is the
-    ///   `file://` behaviour.
+    ///   removes the whole tree. A missing directory is success. DAOS protects the
+    ///   container root.
     /// - `s3://`, `gs://`, `az://`: a **no-op**, `recursive` or not. An object store
     ///   has no directories, so there is nothing to remove. The URI is validated, NO
     ///   request is sent and NOTHING is deleted. To delete the objects under a prefix
     ///   use [`ObjectStore::delete_prefix`] (Python `delete(uri, recursive=True)`,
     ///   `s3-cli delete -r`).
     ///
-    /// Recorded in the op-log as one `DELETE_PREFIX` row on `file://` and `direct://`
+    /// Recorded in the op-log as one `DELETE_PREFIX` row on `file://`, `direct://` and `daos://`
     /// only (issue #228); an object-store `rmdir` deletes nothing and writes no row.
     ///
     /// # Arguments
@@ -4836,8 +4836,8 @@ pub(crate) fn ensure_s3_uris_share_first_uris_server(uris: &[String]) -> Result<
 #[cfg(test)]
 pub(crate) static ENDPOINT_TLS_PORTS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Construct the adapter without loading or connecting to DAOS. The read calls
-/// acquire their own read-only mounts after explicit process initialization.
+/// Construct the adapter without loading or connecting to DAOS. File operations
+/// acquire mounts for the requested access mode after explicit process initialization.
 fn daos_store_for_uri(uri: &str) -> Result<Box<dyn ObjectStore>> {
     crate::daos_uri::DaosUri::parse(uri)?;
     #[cfg(feature = "backend-daos")]
@@ -5457,18 +5457,20 @@ pub async fn generic_upload_files<P: AsRef<Path>>(
     Ok(())
 }
 
-/// Generic upload function with detailed transfer summary.
-pub async fn generic_upload_files_with_summary<P: AsRef<Path>>(
+fn expand_upload_paths<P: AsRef<Path>>(
     dest_prefix: &str,
     patterns: &[P],
-    max_in_flight: usize,
-    progress_callback: Option<Arc<ProgressCallback>>,
-) -> Result<TransferSummary> {
-    // Issue #211: a limit of 0 would hang; refuse it before anything else.
-    crate::concurrency::require_concurrency_at_least_one("max_in_flight", max_in_flight)?;
+) -> Result<Vec<std::path::PathBuf>> {
     // Expand patterns (globs, regex, and single paths)
     let mut paths = Vec::new();
     for pat in patterns {
+        // A DAOS upload of an existing file selects that exact file. In particular,
+        // regex punctuation in "model.bin" must never select "model.bin.bak" too.
+        // Keep the historical pattern precedence of already released backends.
+        if dest_prefix.starts_with("daos://") && pat.as_ref().is_file() {
+            paths.push(pat.as_ref().to_path_buf());
+            continue;
+        }
         let s = pat.as_ref().to_string_lossy();
 
         // Handle different pattern types
@@ -5568,6 +5570,19 @@ pub async fn generic_upload_files_with_summary<P: AsRef<Path>>(
         bail!("No files matched for upload");
     }
 
+    Ok(paths)
+}
+
+/// Generic upload function with detailed transfer summary.
+pub async fn generic_upload_files_with_summary<P: AsRef<Path>>(
+    dest_prefix: &str,
+    patterns: &[P],
+    max_in_flight: usize,
+    progress_callback: Option<Arc<ProgressCallback>>,
+) -> Result<TransferSummary> {
+    // Issue #211: a limit of 0 would hang; refuse it before anything else.
+    crate::concurrency::require_concurrency_at_least_one("max_in_flight", max_in_flight)?;
+    let paths = expand_upload_paths(dest_prefix, patterns)?;
     // Cap the number of concurrent tasks
     let effective_jobs = std::cmp::min(max_in_flight, paths.len());
 
@@ -7677,5 +7692,35 @@ mod zero_copy_writer_tests {
         let bytes = writer.take_payload().expect("payload");
         assert_eq!(&bytes[..1000], &first[..]);
         assert_eq!(&bytes[1000..], &second[..]);
+    }
+}
+
+#[cfg(test)]
+mod upload_path_tests {
+    use super::expand_upload_paths;
+    #[test]
+    fn daos_upload_of_one_existing_file_keeps_the_suffixed_neighbor_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("model.bin");
+        let neighbor = dir.path().join("model.bin.bak");
+        std::fs::write(&base, b"checkpoint").unwrap();
+        std::fs::write(&neighbor, b"backup").unwrap();
+        let selected =
+            expand_upload_paths("daos://pool/cont/dir/", std::slice::from_ref(&base)).unwrap();
+        assert_eq!(
+            expand_upload_paths("file:///out/", std::slice::from_ref(&base))
+                .unwrap()
+                .len(),
+            2,
+            "the existing regex selection of other backends is preserved"
+        );
+        assert_eq!(selected, [base]);
+        let pattern = dir.path().join("model*");
+        assert_eq!(
+            expand_upload_paths("daos://pool/cont/dir/", &[pattern])
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

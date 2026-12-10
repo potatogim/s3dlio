@@ -387,7 +387,7 @@ fn parse_put_max_retries(raw: Option<&str>) -> u32 {
 /// stored (see mlcommons/storage#593) — at the cost of one extra round-trip
 /// per object, so it is opt-in rather than the default.
 ///
-/// Skip verification for local writes and for the read-only DAOS backend.
+/// Local and DFS stores complete their filesystem write before returning.
 ///
 /// Env vars (read at call time, no caching needed):
 ///   `S3DLIO_PUT_VERIFY`         — enable HEAD verification + retry, default false
@@ -2751,6 +2751,7 @@ fn test_close_exit_gate_after_next_spawn_py() {
 /// - `file://`, `direct://`: Creates the directory and any missing parents using
 ///   create_dir_all(); an existing directory is success. `direct://` behaves exactly
 ///   like `file://` (O_DIRECT does not apply to directory operations).
+/// - `daos://`: Creates directories inside an existing POSIX container.
 /// - `s3://`, `az://`, `gs://`: **does nothing and returns `None`.** An object store has
 ///   no directories: a prefix exists as soon as an object is written under it, so there
 ///   is nothing to create. The URI is validated, no request is sent and no marker
@@ -2783,6 +2784,19 @@ pub fn mkdir(py: Python<'_>, uri: &str) -> PyResult<()> {
 
         // Submit to global runtime (io_uring pattern — never calls block_on)
         submit_io(async move { store.mkdir(&uri).await })
+    })
+}
+
+/// Remove an empty directory. With `recursive=True`, remove its entire tree.
+/// The DFS container root is protected. Object stores without directories
+/// follow their existing `ObjectStore.rmdir` behavior.
+#[pyfunction]
+#[pyo3(signature = (uri, recursive = false))]
+fn rmdir(py: Python<'_>, uri: &str, recursive: bool) -> PyResult<()> {
+    let uri = uri.to_owned();
+    py.detach(|| {
+        let store = get_or_create_store(&uri, global_logger()).map_err(py_err)?;
+        submit_io(async move { store.rmdir(&uri, recursive).await })
     })
 }
 
@@ -3174,7 +3188,8 @@ pub fn delete(py: Python<'_>, uri: &str, recursive: bool) -> PyResult<()> {
         // Submit to global runtime (io_uring pattern — never calls block_on).
         // The selection and deletion are the library's `delete_contract`,
         // shared with `s3-cli delete`.
-        submit_io(async move {
+        let exact_dfs_path = !recursive && uri_owned.starts_with("daos://");
+        run_on_global_rt(async move {
             if recursive {
                 crate::delete_contract::delete_objects_under_literal_prefix(
                     store.as_ref(),
@@ -3190,6 +3205,17 @@ pub fn delete(py: Python<'_>, uri: &str, recursive: bool) -> PyResult<()> {
                 .into_result(&uri_owned, None)
             } else {
                 crate::delete_contract::delete_exact_object(store.as_ref(), &uri_owned).await
+            }
+        })
+        .map_err(|err| {
+            if exact_dfs_path
+                && err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|cause| cause.kind() == std::io::ErrorKind::IsADirectory)
+            {
+                pyo3::exceptions::PyIsADirectoryError::new_err(error_chain_message(&err))
+            } else {
+                py_err(err)
             }
         })
     })
@@ -3997,6 +4023,19 @@ impl PyObjectWriter {
         })
     }
 
+    /// Cancel an unfinished write and wait for the backend's cleanup. This
+    /// closes the writer even if cleanup raises. Repeated cancellation is harmless.
+    fn cancel(&self, py: Python<'_>) -> PyResult<()> {
+        self.stamp.check()?;
+        py.detach(|| {
+            let mut guard = lock_ignoring_poison(&self.inner);
+            match guard.take() {
+                Some(writer) => submit_io(async move { writer.cancel().await }),
+                None => Ok(()),
+            }
+        })
+    }
+
     /// Get the number of bytes written so far (as of the last completed write; it does
     /// not wait for a write in flight on another thread)
     fn bytes_written(&self) -> PyResult<u64> {
@@ -4035,6 +4074,30 @@ pub fn create_s3_writer(
                 .map_err(|e| e.context("Failed to create S3 writer"))?;
 
             Ok(PyObjectWriter::new(writer))
+        })
+    })
+}
+
+/// Stage chunks in a DAOS POSIX container and replace the target at finalize().
+/// Dropping the writer before finalization discards the staged write.
+#[pyfunction]
+#[pyo3(signature = (uri, options = None))]
+fn create_daos_writer(
+    py: Python<'_>,
+    uri: String,
+    options: Option<&PyWriterOptions>,
+) -> PyResult<PyObjectWriter> {
+    crate::daos_uri::DaosUri::parse(&uri)
+        .and_then(|target| target.require_file())
+        .map_err(py_err)?;
+    let opts = options.map(|o| o.inner.clone()).unwrap_or_default();
+    py.detach(|| {
+        let store = get_or_create_store(&uri, global_logger()).map_err(py_err)?;
+        submit_io(async move {
+            store
+                .create_writer(&uri, opts)
+                .await
+                .map(PyObjectWriter::new)
         })
     })
 }
@@ -4823,6 +4886,7 @@ pub fn register_core_functions(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add_function(wrap_pyfunction!(mkdir, m)?)?;
     m.add_function(wrap_pyfunction!(mkdir_async, m)?)?;
+    m.add_function(wrap_pyfunction!(rmdir, m)?)?;
     m.add_function(wrap_pyfunction!(get_many_stats, m)?)?;
     m.add_function(wrap_pyfunction!(get_many_stats_async, m)?)?;
     m.add_function(wrap_pyfunction!(get_many_async_py, m)?)?;
@@ -4843,6 +4907,7 @@ pub fn register_core_functions(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyObjectWriter>()?;
     m.add_class::<PyBytesView>()?; // Zero-copy buffer wrapper
     m.add_function(wrap_pyfunction!(create_s3_writer, m)?)?;
+    m.add_function(wrap_pyfunction!(create_daos_writer, m)?)?;
     m.add_function(wrap_pyfunction!(create_azure_writer, m)?)?;
     m.add_function(wrap_pyfunction!(create_filesystem_writer, m)?)?;
     m.add_function(wrap_pyfunction!(create_direct_filesystem_writer, m)?)?;
@@ -5209,6 +5274,41 @@ mod issue171_store_cache_routing_tests {
         assert!(is_daos_batch(&uris).is_err());
         uris.reverse();
         assert!(is_daos_batch(&uris).is_err());
+    }
+
+    #[cfg(feature = "backend-daos")]
+    #[test]
+    fn daos_python_unlink_distinguishes_an_empty_directory() {
+        use crate::daos_store::DaosObjectStore;
+        use daos::{mock::MemDfs, ConnectOptions, Dfs};
+
+        let mock = Arc::new(MemDfs::new());
+        let dfs = Dfs::connect_mock_with(
+            mock.clone(),
+            &ConnectOptions::new("PythonDelete", "Nodes").balanced(true),
+        )
+        .unwrap();
+        dfs.write("/dir/file", b"data").unwrap();
+        let dir = "daos://PythonDelete/Nodes/dir";
+        let key = StoreKey::from_uri(dir).unwrap();
+        let slot = StoreSlot::new();
+        slot.store
+            .get_or_init(|| Arc::new(DaosObjectStore::with_mock(mock)));
+        store_cache().insert(key.clone(), Arc::new(slot));
+        Python::initialize();
+        Python::attach(|py| {
+            let file = format!("{dir}/file");
+            delete(py, &file, false).unwrap();
+            delete(py, &file, false).unwrap();
+            let err = delete(py, dir, false).unwrap_err();
+            assert!(
+                err.is_instance_of::<pyo3::exceptions::PyIsADirectoryError>(py),
+                "{err}"
+            );
+            rmdir(py, dir, false).unwrap();
+            assert!(dfs.try_metadata("/dir").unwrap().is_none());
+        });
+        store_cache().remove(&key);
     }
 
     #[cfg(feature = "backend-daos")]

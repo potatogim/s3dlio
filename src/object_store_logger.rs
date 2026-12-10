@@ -66,10 +66,10 @@ fn strip_uri_scheme(uri: &str) -> String {
 }
 
 /// `true` for the URIs of the stores that have real directories (`file://`,
-/// `direct://`); `false` for object stores, where `mkdir` / `rmdir` are no-ops
+/// `direct://`, `daos://`); `false` for object stores, where `mkdir` / `rmdir` are no-ops
 /// (issue #229).
 fn is_filesystem_uri(uri: &str) -> bool {
-    uri.starts_with("file://") || uri.starts_with("direct://")
+    uri.starts_with("file://") || uri.starts_with("direct://") || uri.starts_with("daos://")
 }
 
 /// Get a numeric thread identifier for logging.
@@ -805,7 +805,7 @@ impl ObjectStore for LoggedObjectStore {
     // * `pre_stat_objects`: not overridden; the default stats through this wrapper
     //   (one HEAD row per URI). `pre_stat_and_cache` additionally hands the sizes
     //   to the inner store's cache (`seed_size_cache`) without a request.
-    // * `rmdir` on `file://` / `direct://`: recorded as ONE `DELETE_PREFIX` row on
+    // * `rmdir` on `file://` / `direct://` / `daos://`: recorded as ONE `DELETE_PREFIX` row on
     //   the directory URI (bytes 0, count 0, no first byte, the error on failure),
     //   recursive or not, exactly as `delete_prefix` is, so a whole tree removed
     //   through s3dlio is never missing from the log (issue #228). `DELETE_PREFIX` is
@@ -897,8 +897,7 @@ impl ObjectStore for LoggedObjectStore {
 
     async fn copy(&self, src_uri: &str, dst_uri: &str) -> Result<()> {
         if self.inner.has_native_copy() {
-            // A native copy is one backend call that no op name describes: forwarded,
-            // not recorded.
+            // Let the backend run its native copy, including any streaming or offload.
             return self.inner.copy(src_uri, dst_uri).await;
         }
         // The trait default (`get` then `put`), run over THIS wrapper so that the real
@@ -939,7 +938,7 @@ impl ObjectStore for LoggedObjectStore {
         // Same shape as `delete_prefix`: the directory URI, bytes 0, count 0 (the
         // number of entries removed is not known), no first_byte. Recorded whether
         // the removal succeeds or fails, recursive or not (issue #228), on file://
-        // and direct:// -- the stores where a directory really is removed.
+        // direct:// and daos:// where a directory really is removed.
         self.log_operation("DELETE_PREFIX", uri, 0, 0, start, None, end, error);
 
         result

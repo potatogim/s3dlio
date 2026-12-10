@@ -37,6 +37,8 @@ pub mod daos_init;
 #[cfg(feature = "backend-daos")]
 mod daos_store;
 pub mod daos_uri;
+#[cfg(feature = "backend-daos")]
+mod daos_writer;
 pub mod data_formats;
 pub mod dotenv; // `.env` handling: the one S3DLIO_LOAD_DOTENV switch (#243)
 pub mod download;

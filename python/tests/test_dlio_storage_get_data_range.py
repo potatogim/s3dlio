@@ -139,6 +139,23 @@ def _make_torch_storage():
 
 
 class TestGetDataRangeGuard:
+    @pytest.mark.parametrize("factory", [_make_storage, _make_torch_storage])
+    def test_daos_delete_only_falls_back_for_a_directory(self, factory):
+        store = factory()
+        uri = "daos://research/training/node"
+        with (
+            mock.patch.object(
+                s3dlio, "delete", side_effect=[IsADirectoryError(), PermissionError()]
+            ) as delete,
+            mock.patch.object(s3dlio, "rmdir", create=True) as rmdir,
+        ):
+            assert store.delete_node(uri)
+            delete.assert_called_once_with(uri)
+            rmdir.assert_called_once_with(uri)
+            with pytest.raises(PermissionError):
+                store.delete_node(uri)
+            rmdir.assert_called_once_with(uri)
+
     def test_daos_absolute_uri_keeps_its_container(self):
         store = _make_storage()
         store.prefix = "daos://research/training"
@@ -148,12 +165,21 @@ class TestGetDataRangeGuard:
         read.assert_called_once_with(uri, offset=4, length=8)
         assert store.get_uri("shard.bin") == "daos://research/training/shard.bin"
 
-    def test_daos_put_rejects_before_reading_the_source(self):
+    def test_daos_put_uses_the_original_buffer_for_large_objects(self):
         store = _make_storage()
-        source = mock.Mock(spec=["read"])
-        with pytest.raises(s3dlio.UnsupportedOperationError, match="read-only"):
-            store.put_data("daos://research/training/shard.bin", source)
-        source.read.assert_not_called()
+        store.prefix = "daos://research/training"
+        source = bytearray(b"sample")
+        with (
+            mock.patch.object(s3dlio, "put_bytes") as put,
+            mock.patch.object(
+                s3dlio_storage._multipart_config,
+                "multipart_threshold_bytes",
+                return_value=1,
+            ),
+        ):
+            store.put_data("shard.bin", source)
+        put.assert_called_once_with("daos://research/training/shard.bin", source)
+        assert put.call_args.args[1] is source
 
     def test_offset_only_calls_get_range_not_full_get(self):
         """offset given, length omitted (None) -- must call get_range()

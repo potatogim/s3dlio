@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! Process startup for the native DAOS reader. Each spawned process initializes its own client.
+//! Process startup for the native DAOS backend. Each spawned process initializes its own client.
 
 use anyhow::{ensure, Context, Result};
 

@@ -11,7 +11,7 @@ with DLIO's existing infrastructure, it supports ALL s3dlio backends:
   - gs://   - Google Cloud Storage
   - file:// - Local filesystem (POSIX)
   - direct:// - Direct I/O filesystem (O_DIRECT)
-  - daos:// - DAOS POSIX containers (read-only, optional backend)
+  - daos:// - DAOS POSIX containers (optional backend)
 
 Installation:
     1. pip install s3dlio  (or install from wheel)
@@ -35,7 +35,11 @@ from dlio_benchmark.storage.s3_storage import S3Storage
 from dlio_benchmark.common.enumerations import NamespaceType, MetadataType
 from dlio_benchmark.utils.utility import Profile
 
-from s3dlio.integrations.dlio import _daos_node_type, _multipart_config
+from s3dlio.integrations.dlio import (
+    _daos_node_type,
+    _delete_storage_node,
+    _multipart_config,
+)
 
 dlp = Profile(MODULE_STORAGE)
 _logger = logging.getLogger(__name__)
@@ -53,7 +57,7 @@ class S3PyTorchConnectorStorage(S3Storage):
     - gs://     Google Cloud Storage
     - file://   Local filesystem (POSIX)
     - direct:// Direct I/O filesystem (O_DIRECT)
-    - daos://   DAOS POSIX containers (read-only, optional backend)
+    - daos://   DAOS POSIX containers (optional backend)
 
     Environment Variables by Backend:
 
@@ -246,7 +250,7 @@ class S3PyTorchConnectorStorage(S3Storage):
         """
         uri = self.get_uri(id)
         try:
-            s3dlio.delete(uri)
+            _delete_storage_node(uri)
             return True
         except FileNotFoundError:
             return True
@@ -270,9 +274,6 @@ class S3PyTorchConnectorStorage(S3Storage):
             offset: Not supported (full object write only)
             length: Not supported (full object write only)
         """
-        if id.startswith("daos://"):
-            raise s3dlio.UnsupportedOperationError("DAOS DFS access is read-only")
-
         # Handle BytesIO objects (from numpy.save, etc.). Zero copy (Rule #1): getbuffer() is a
         # memoryview over the BytesIO's own memory, which put_bytes / the multipart writer
         # read in place; getvalue() would copy the whole payload into a new bytes object.
@@ -294,10 +295,12 @@ class S3PyTorchConnectorStorage(S3Storage):
 
         view = None  # derived memoryview of `content`; released in `finally`
         try:
-            size = len(content)
-            threshold = _multipart_config.multipart_threshold_bytes()
-            if _multipart_config.multipart_disabled() or size < threshold:
-                # Single PUT — no three-phase overhead, matches library default behaviour.
+            if (
+                id.startswith("daos://")
+                or _multipart_config.multipart_disabled()
+                or len(content) < _multipart_config.multipart_threshold_bytes()
+            ):
+                # DFS takes the caller's full buffer and publishes the staged file on success.
                 s3dlio.put_bytes(id, content)
             else:
                 # Multipart upload — higher throughput for large objects,

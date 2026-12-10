@@ -559,7 +559,7 @@ def test_compat_s3item_reports_the_exact_key(fake_torch_in_process, uri, bucket,
     assert (item.bucket, item.key) == (bucket, key)
 
 
-def test_compat_client_preserves_full_daos_read_uri(fake_torch_in_process, monkeypatch):
+def test_compat_client_preserves_full_daos_uri(fake_torch_in_process, monkeypatch):
     import s3dlio.compat.s3torchconnector as stc
 
     prefix = "daos://Pool/Cont/data/"
@@ -569,8 +569,18 @@ def test_compat_client_preserves_full_daos_read_uri(fake_torch_in_process, monke
     assert client.get_object("unused", uri).read() == uri
     item = stc.S3Item(uri, b"value")
     assert client.get_object(item.bucket, item.key).read() == uri
-    with pytest.raises(stc._core.UnsupportedOperationError, match="read-only"):
-        client.put_object(item.bucket, item.key)
+    writes = []
+    monkeypatch.setattr(
+        stc._core,
+        "put_bytes",
+        lambda target, data: writes.append((target, bytes(data))),
+    )
+    writer = client.put_object(item.bucket, item.key)
+    writer.write(b"sample")
+    writer.close()
+    assert writes == [(uri, b"sample")]
+    client.put_object(item.bucket, item.key).close()
+    assert writes == [(uri, b"sample"), (uri, b"")]
     monkeypatch.setattr(stc._core, "list", lambda request, recursive: [request])
     (page,) = client.list_objects("unused", prefix)
     assert page.object_info[0].key == prefix

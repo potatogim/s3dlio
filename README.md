@@ -251,24 +251,42 @@ s3dlio provides unified storage operations across all backends with consistent U
 - **🌐 Google Cloud Storage**: `gs://bucket/prefix/` or `gcs://bucket/prefix/` - Production ready with **RangeEngine** and full ObjectStore integration
 - **📁 Local File System**: `file:///path/to/directory/` - High-speed local file operations with **RangeEngine** support
 - **⚡ DirectIO**: `direct:///path/to/directory/` - Bypass OS cache for maximum I/O performance with **RangeEngine**
-- **DAOS DFS** supports read-only access to existing POSIX containers with `daos://pool/container/path` and the optional `backend-daos` feature.
+- **DAOS DFS** reads and writes files in existing POSIX containers with `daos://pool/container/path` and the optional `backend-daos` feature.
 
-### Read a DAOS dataset
+### Read, write and delete DAOS files
 
-Build on 64-bit glibc Linux. Reads use the `daos` Rust crate to load the DAOS client libraries at runtime. The client machine needs `daos-client`, a running `daos_agent`, and read access to the pool and POSIX container. Set `RUST_DAOS_LIBDFS` if `libdfs.so` is outside the loader's search path.
+Build on 64-bit glibc Linux with the accompanying patched `rust-daos` checkout beside `s3dlio` (`../rust-daos`). The dependency supplies transactional file rename and balanced mounts. s3dlio uses the `daos` Rust crate to load the DAOS client libraries at runtime. The client machine needs `daos-client`, a running `daos_agent`, and access to the pool and POSIX container. Uploads and deletes require write permission. Set `RUST_DAOS_LIBDFS` if `libdfs.so` is outside the loader's search path.
 
 ```sh
 cargo build --release --locked --bin s3-cli --features backend-daos
 target/release/s3-cli ls daos://tank/datasets/train/
 target/release/s3-cli download daos://tank/datasets/train/shard-0001.tar ./downloads/
+target/release/s3-cli cp ./shard.tar daos://tank/datasets/run-42/shard.tar
+target/release/s3-cli delete daos://tank/datasets/run-42/shard.tar
 ```
 
-The pool and container accept case-sensitive labels or UUIDs. Paths inside the container are literal UTF-8. Full reads, positional reads, typed HEAD, stat, and recursive directory listing are available. A range stops at EOF. DFS reads directly into the buffer returned as Rust `Bytes` or a Python `BytesView`. Writes and reads into a caller-provided buffer return an unsupported-operation error. Each process connects to one DAOS system. [rust-daos client requirements](https://github.com/potatogim/rust-daos/tree/v0.1.1#requirements-at-run-time)
+The backend requests a balanced DFS mount for existing POSIX containers created in either relaxed or balanced mode. [DAOS mount modes](https://github.com/daos-stack/daos/blob/v2.8.1/src/client/dfs/mnt.c#L660-L694)
+
+The pool and container accept case-sensitive labels or UUIDs. Paths inside the container are literal UTF-8. Full reads, positional reads, typed HEAD, stat, and recursive directory listing are available. A range stops at EOF. DFS reads directly into the buffer returned as Rust `Bytes` or a Python `BytesView`. For writes, DFS consumes the supplied buffer directly. A compressing writer streams zstd output to DFS. Each process connects to one DAOS system. [rust-daos client requirements](https://github.com/potatogim/rust-daos/tree/v0.1.1#requirements-at-run-time)
+
+Single writes, multipart writes and streaming writers create missing parent directories. Each writer stages its data beside the destination. Finalization closes the file and calls `Dfs::rename` on the same mount to publish it in a DFS transaction. Readers of the destination see the previous file until publication. Calling `writer.cancel()` or dropping a writer discards its staging file. Leave `DFS_USE_DTX` unset or set it to `1` for writes. Names of the form `.s3dlio-stage-` followed by 32 lowercase hexadecimal digits are reserved and omitted from listings. A process killed before cleanup can leave one of these files accessible through dfuse.
+
+Delete an individual file by its exact URI. To remove the files under a directory with the CLI, use `s3-cli delete -r daos://pool/container/directory/`. Prefix deletion leaves directories in place. In Python, `s3dlio.rmdir(uri)` removes an empty directory and `s3dlio.rmdir(uri, recursive=True)` removes the named tree. Both protect the container root. Pool and container provisioning remains an administrative operation.
 
 For Python, run `EXTRA_FEATURES=backend-daos ./build_pyo3.sh slim`, then install the wheel in `target/wheels/` matching your Python version. Set `S3DLIO_DAOS_INIT=1` before starting a fresh interpreter and import `s3dlio` before libraries that start native threads. This opt-in allows the extension to initialize DAOS while it has exclusive access to the process environment. Use the `spawn` start method for worker processes and import `s3dlio` first in each worker. For Rust applications, call `s3dlio::daos_init::init_single_threaded()?` in `main` before constructing Tokio. [rust-daos initialization and fork support](https://github.com/potatogim/rust-daos/blob/v0.1.1/README.md#initialisation)
 
 ```sh
-S3DLIO_DAOS_INIT=1 python -c 'import s3dlio; print(len(s3dlio.get_range("daos://tank/datasets/train/shard-0001.tar", 0, 512)))'
+S3DLIO_DAOS_INIT=1 python - <<'PYTHON'
+import s3dlio
+
+uri = "daos://tank/datasets/run-42/shard.bin"
+writer = s3dlio.create_daos_writer(uri)
+writer.write_chunk(b"first block")
+writer.write_chunk(b"second block")
+writer.finalize()
+assert memoryview(s3dlio.get_range(uri, 0, 5)) == b"first"
+s3dlio.delete(uri)
+PYTHON
 ```
 
 To check an installation, point the integration test at a small existing DAOS directory and the same directory mounted through dfuse. The test compares bytes, ranges, metadata and one dataset iteration.
@@ -277,6 +295,14 @@ To check an installation, point the integration test at a small existing DAOS di
 S3DLIO_TEST_DAOS_DIR=daos://tank/datasets/fixture/ \
 S3DLIO_TEST_DFUSE_DIR=/mnt/dfuse/fixture \
 uv run --no-sync pytest -q python/tests/test_daos_read.py
+```
+
+The write test creates a temporary subdirectory and checks overwrites, cancellation, deletion and checkpoint restoration through both paths. Supply a writable pair of fixture paths and mount dfuse with `--disable-caching` for immediate cross-client readback.
+
+```sh
+S3DLIO_TEST_DAOS_WRITE_DIR=daos://tank/datasets/fixture/ \
+S3DLIO_TEST_DFUSE_WRITE_DIR=/mnt/dfuse/fixture \
+uv run --no-sync pytest -q tests/daos_write_test.py
 ```
 
 ### Concurrent Range GET Performance Features

@@ -717,8 +717,6 @@ class S3Client:
             Writer object with write() and close() methods
         """
         uri = self._make_uri(bucket, key)
-        if uri.startswith("daos://"):
-            raise _core.UnsupportedOperationError("DAOS DFS access is read-only")
 
         class _S3Writer:
             def __init__(self, uri):
@@ -731,7 +729,7 @@ class S3Client:
 
             def close(self):
                 """Upload accumulated data via put_bytes (getbuffer(): no copy)"""
-                if self.buffer.tell() > 0:
+                if self.buffer.tell() > 0 or self.uri.startswith("daos://"):
                     # A memoryview over the BytesIO's own memory, read in place by
                     # put_bytes (it holds the export for the blocking call).
                     payload = self.buffer.getbuffer()

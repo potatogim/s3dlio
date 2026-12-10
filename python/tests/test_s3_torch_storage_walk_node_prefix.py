@@ -116,11 +116,20 @@ def test_daos_walk_preserves_literal_directory_name():
     listing.assert_called_once_with(directory + "/")
 
 
-def test_daos_write_is_rejected_before_reading_the_source():
-    source = mock.Mock(spec=["read"])
-    with pytest.raises(s3dlio.UnsupportedOperationError, match="read-only"):
-        _make_torch_storage().put_data("daos://Pool/Cont/file", source)
-    source.read.assert_not_called()
+def test_daos_write_uses_the_full_uri_and_dfs_for_large_objects():
+    uri = "daos://Pool/Cont/train?set#1"
+    source = bytearray(b"sample")
+    with (
+        mock.patch.object(s3dlio, "put_bytes") as put,
+        mock.patch.object(
+            s3_torch_storage._multipart_config,
+            "multipart_threshold_bytes",
+            return_value=1,
+        ),
+    ):
+        _make_torch_storage().put_data(uri, source)
+    put.assert_called_once_with(uri, source)
+    assert put.call_args.args[1] is source
 
 
 class TestWalkNodePreservesSubdirectoryStructure:

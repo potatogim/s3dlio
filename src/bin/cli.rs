@@ -358,7 +358,7 @@ enum Command {
         #[arg(long = "endpoints", value_name = "HOST:PORT[,HOST:PORT...]")]
         endpoints: Option<String>,
     },
-    /// Upload local files to any storage backend (S3, Azure, GCS, file://, direct://), supports glob and regex patterns
+    /// Upload local files to a storage backend, including DAOS POSIX containers. Supports glob and regex patterns.
     Upload {
         /// One or more local files, directories, glob patterns ('*','?'), or regex patterns
         #[arg(required = true)]
@@ -409,6 +409,10 @@ enum Command {
     /// Direction is inferred automatically:
     /// - local -> URI  : upload
     /// - URI   -> local: download
+    /// - daos:// -> daos://: copy one file within a POSIX container
+    ///
+    /// When copying one file to DAOS, the destination is the exact file URI.
+    /// End it with '/' (or name the container root) to keep the source filename.
     Cp {
         /// Source local path or storage URI
         src: String,
@@ -582,16 +586,41 @@ fn is_storage_uri(path_or_uri: &str) -> bool {
         || path_or_uri.starts_with("daos://")
 }
 
+/// A trailing slash (or the container root) keeps the source filename.
+fn daos_copy_target<'a>(src: &str, dest: &'a str) -> Result<std::borrow::Cow<'a, str>> {
+    use s3dlio::daos_uri::DaosUri;
+    let target = DaosUri::parse(dest)?;
+    let path = if src.starts_with("daos://") {
+        let source = DaosUri::parse(src)?;
+        source.require_file()?;
+        if (source.pool, source.container) != (target.pool, target.container) {
+            bail!("cp between DAOS URIs requires the same pool and container");
+        }
+        source.path
+    } else {
+        src
+    };
+    if target.path.ends_with('/') {
+        let filename = Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("missing source filename")?;
+        return Ok(format!("{}/{filename}", dest.trim_end_matches('/')).into());
+    }
+    Ok(dest.into())
+}
+
 #[derive(Debug, Default)]
-struct ReadSelection {
+struct CommandSelection {
     keylist: Option<Vec<String>>,
     filter: Option<ListPattern>,
+    delete_filter: Option<regex::Regex>,
 }
 
 impl Command {
     /// Validate the selection before opening a keylist, loading a client or
     /// creating the runtime. An invalid regex never issues a storage request.
-    fn prepare_selection(&self) -> Result<ReadSelection> {
+    fn prepare_selection(&self) -> Result<CommandSelection> {
         let (pattern, keylist) = match self {
             Self::Get {
                 uri,
@@ -619,18 +648,36 @@ impl Command {
                 (pattern, keylist.as_deref())
             }
             Self::Download { pattern, .. } | Self::GenericList { pattern, .. } => (pattern, None),
-            _ => return Ok(ReadSelection::default()),
+            Self::Delete {
+                pattern: Some(pattern),
+                uri,
+                recursive,
+                ..
+            } => {
+                if !recursive {
+                    bail!("-p/--pattern filters the objects selected by -r/--recursive; add -r, or drop -p to delete the one object {uri}");
+                }
+                return Ok(CommandSelection {
+                    delete_filter: Some(
+                        regex::Regex::new(pattern)
+                            .with_context(|| format!("Invalid regex pattern: '{pattern}'"))?,
+                    ),
+                    ..CommandSelection::default()
+                });
+            }
+            _ => return Ok(CommandSelection::default()),
         };
-        Ok(ReadSelection {
+        Ok(CommandSelection {
             filter: pattern.as_deref().map(ListPattern::new).transpose()?,
             keylist: keylist.map(read_keylist).transpose()?,
+            delete_filter: None,
         })
     }
 
     #[cfg(feature = "backend-daos")]
-    /// Only reads require a DAOS runtime. The read-only store rejects writes.
-    fn first_daos_read<'a>(&'a self, selection: &'a ReadSelection) -> Option<&'a str> {
-        let src = match self {
+    /// Find a DAOS input or destination for commands that actually access DFS.
+    fn first_daos_uri<'a>(&'a self, selection: &'a CommandSelection) -> Option<&'a str> {
+        let uri = match self {
             Self::Get {
                 uri,
                 endpoints: None,
@@ -644,12 +691,24 @@ impl Command {
                 }
                 None => uri.as_ref()?,
             },
-            Self::Stat { uri } | Self::GenericList { uri, .. } => uri,
+            Self::Stat { uri } | Self::GenericList { uri, .. } | Self::Delete { uri, .. } => uri,
             Self::Download { src, .. } => src,
+            Self::Put {
+                uri_prefix,
+                endpoints: None,
+                ..
+            } => uri_prefix,
+            Self::Upload { dest, .. } => dest,
+            Self::Cp { src, dest, .. }
+                if src.starts_with("daos://") && dest.starts_with("daos://") =>
+            {
+                src
+            }
             Self::Cp { src, dest, .. } if !is_storage_uri(dest) => src,
+            Self::Cp { src, dest, .. } if !is_storage_uri(src) => dest,
             _ => return None,
         };
-        src.starts_with("daos://").then_some(src.as_str())
+        uri.starts_with("daos://").then_some(uri.as_str())
     }
 }
 
@@ -888,7 +947,7 @@ fn run() -> Result<()> {
         unsafe { std::env::set_var("AWS_CA_BUNDLE", bundle) };
     }
     #[cfg(feature = "backend-daos")]
-    if let Some(uri) = cli.cmd.first_daos_read(&selection) {
+    if let Some(uri) = cli.cmd.first_daos_uri(&selection) {
         s3dlio::capabilities::object_capabilities(uri)?;
         s3dlio::daos_init::init_single_threaded()?;
     }
@@ -916,7 +975,7 @@ mod runtime_marker_tests {
     }
 }
 
-async fn async_main(cli: Cli, selection: ReadSelection) -> Result<()> {
+async fn async_main(cli: Cli, selection: CommandSelection) -> Result<()> {
     // Initialize tracing with env filter (compatible with dl-driver/s3-bench)
     // NOTE: 2025-12-03 - Debug-level logging for ALL crates causes hangs during AWS SDK operations.
     // Root cause: h2, hyper, and AWS SDK crates deadlock when debug/trace logging is active
@@ -1034,13 +1093,13 @@ async fn async_main(cli: Cli, selection: ReadSelection) -> Result<()> {
             uri,
             jobs,
             recursive,
-            pattern,
+            ..
         } => {
             // Check AWS credentials for S3 URIs
             if requires_aws_credentials(&uri) {
                 check_aws_credentials()?;
             }
-            delete_cmd(&uri, jobs, recursive, pattern.as_deref()).await?
+            delete_cmd(&uri, jobs, recursive, selection.delete_filter.as_ref()).await?
         }
 
         Command::Upload {
@@ -1062,7 +1121,8 @@ async fn async_main(cli: Cli, selection: ReadSelection) -> Result<()> {
 
             for pattern in &files {
                 let s = pattern.to_string_lossy();
-                if s.contains('*') || s.contains('?') {
+                let literal = dest.starts_with("daos://") && pattern.is_file();
+                if !literal && (s.contains('*') || s.contains('?')) {
                     for entry in glob::glob(&s)? {
                         match entry {
                             Ok(path) => {
@@ -1265,6 +1325,27 @@ async fn async_main(cli: Cli, selection: ReadSelection) -> Result<()> {
             let dest_is_uri = is_storage_uri(&dest);
 
             match (src_is_uri, dest_is_uri) {
+                (_, true)
+                    if dest.starts_with("daos://")
+                        && (src.starts_with("daos://")
+                            || (!src_is_uri && Path::new(&src).is_file())) =>
+                {
+                    let target = daos_copy_target(&src, &dest)?;
+                    let store = store_for_uri_with_logger(&target, global_logger())?;
+                    if src_is_uri {
+                        if recursive {
+                            bail!("cp between DAOS URIs currently supports one source file");
+                        }
+                        store.copy(&src, &target).await?;
+                    } else {
+                        // The file reader returns its owned Bytes; the DAOS store accepts
+                        // that same allocation without converting the payload.
+                        let local_uri = format!("file://{src}");
+                        let local = store_for_uri_with_logger(&local_uri, global_logger())?;
+                        store.put(&target, local.get(&local_uri).await?).await?;
+                    }
+                    safe_println!("CP summary: attempted=1, succeeded=1, failed=0");
+                }
                 (false, true) => {
                     if requires_aws_credentials(&dest) {
                         check_aws_credentials()?;
@@ -1623,7 +1704,7 @@ async fn stat_cmd(uri: &str) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 async fn get_cmd(
     uri: Option<&str>,
-    selection: ReadSelection,
+    selection: CommandSelection,
     jobs: usize,
     concurrent: Option<usize>,
     recursive: bool,
@@ -1634,7 +1715,9 @@ async fn get_cmd(
     // Determine concurrency level (prefer concurrent over jobs for mp compatibility)
     let concurrency = concurrent.unwrap_or(jobs);
 
-    let ReadSelection { keylist, filter } = selection;
+    let CommandSelection {
+        keylist, filter, ..
+    } = selection;
 
     // Pre-tune GCS subchannels to match concurrency before the first GCS client init.
     // The GCS client is a process-wide singleton (OnceCell); this must be called
@@ -2100,26 +2183,19 @@ async fn get_cmd(
 ///
 /// This is an intentional compatibility change from the earlier implicit
 /// expansion (prefix without `-r`, parent-listing fallback).
-async fn delete_cmd(uri: &str, _jobs: usize, recursive: bool, pattern: Option<&str>) -> Result<()> {
-    use regex::Regex;
+async fn delete_cmd(
+    uri: &str,
+    _jobs: usize,
+    recursive: bool,
+    pattern: Option<&regex::Regex>,
+) -> Result<()> {
     use s3dlio::object_store::store_for_uri_with_logger;
-
-    if pattern.is_some() && !recursive {
-        bail!(
-            "-p/--pattern filters the objects selected by -r/--recursive; add -r, or drop -p to \
-             delete the one object {uri}"
-        );
-    }
-    // Validate the pattern before anything is sent.
-    let re = pattern
-        .map(|pat| Regex::new(pat).with_context(|| format!("Invalid regex pattern: '{pat}'")))
-        .transpose()?;
 
     let logger = global_logger();
     let store = store_for_uri_with_logger(uri, logger)?;
 
     if recursive {
-        let filter = pattern.zip(re.as_ref());
+        let filter = pattern.map(|re| (re.as_str(), re));
         delete_prefix_objects(store.as_ref(), uri, filter).await
     } else {
         delete_exact_object(store.as_ref(), uri).await
@@ -2452,19 +2528,27 @@ mod tests {
 
     #[cfg(feature = "backend-daos")]
     #[test]
-    fn daos_startup_follows_read_sources_including_mixed_keylists() {
+    fn daos_startup_follows_source_and_destination_including_mixed_keylists() {
         let uri = "daos://Pool/Container/train.bin";
         for (args, expected) in [
             (vec!["ls", uri], Some(uri)),
             (vec!["get", uri, "--length", "0"], Some(uri)),
             (vec!["download", uri, "out"], Some(uri)),
             (vec!["cp", uri, "out"], Some(uri)),
-            (vec!["cp", "in", uri], None),
+            (vec!["cp", "in", uri], Some(uri)),
+            (vec!["upload", "sample.bin", uri], Some(uri)),
+            (vec!["put", uri], Some(uri)),
+            (vec!["rm", uri], Some(uri)),
+            (vec!["rm", "-r", uri], Some(uri)),
+            (vec!["cp", uri, "s3://b/key"], None),
+            (vec!["cp", uri, "daos://Pool/Container/dest"], Some(uri)),
+            (vec!["upload", "sample.bin", "file:///tmp/out/"], None),
+            (vec!["put", "s3://bucket/key"], None),
             (vec!["get", "file:///tmp/in"], None),
         ] {
             let cli = Cli::try_parse_from(std::iter::once("s3-cli").chain(args)).unwrap();
             let selection = cli.cmd.prepare_selection().unwrap();
-            assert_eq!(cli.cmd.first_daos_read(&selection), expected);
+            assert_eq!(cli.cmd.first_daos_uri(&selection), expected);
         }
         let keys = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(keys.path(), format!("# comment\nfile:///tmp/in\n{uri}\n")).unwrap();
@@ -2473,8 +2557,36 @@ mod tests {
                 .unwrap();
         let selection = cli.cmd.prepare_selection().unwrap();
         drop(keys);
-        assert_eq!(cli.cmd.first_daos_read(&selection), Some(uri));
+        assert_eq!(cli.cmd.first_daos_uri(&selection), Some(uri));
         assert_eq!(selection.keylist.unwrap(), ["file:///tmp/in", uri]);
+    }
+
+    #[test]
+    fn daos_copy_accepts_files_and_same_container_directory_destinations() {
+        let src = "daos://Pool/Container/dir/input.bin";
+        assert_eq!(
+            super::daos_copy_target("local/input.bin", "daos://Pool/Container/out.bin").unwrap(),
+            "daos://Pool/Container/out.bin"
+        );
+        assert_eq!(
+            super::daos_copy_target("input.bin", "daos://Pool/Container/dir/").unwrap(),
+            "daos://Pool/Container/dir/input.bin"
+        );
+        assert_eq!(
+            super::daos_copy_target(src, "daos://Pool/Container/out.bin").unwrap(),
+            "daos://Pool/Container/out.bin"
+        );
+        assert_eq!(
+            super::daos_copy_target(src, "daos://Pool/Container/new/").unwrap(),
+            "daos://Pool/Container/new/input.bin"
+        );
+        assert_eq!(
+            super::daos_copy_target(src, "daos://Pool/Container").unwrap(),
+            "daos://Pool/Container/input.bin"
+        );
+        assert!(super::daos_copy_target(src, "daos://Pool/Elsewhere/out.bin").is_err());
+        assert!(super::daos_copy_target(src, "daos://pool/Container/out.bin").is_err());
+        assert!(super::daos_copy_target("daos://Pool/Container/dir/", src).is_err());
     }
 
     #[test]

@@ -27,7 +27,8 @@ EXTRA_FEATURES="backend-daos" ./build_pyo3.sh        # Python wheel
 ```
 
 - **To build:** nothing. The [`daos`](https://crates.io/crates/daos) crate loads `libdfs.so` at run time.
-  A `.env` file cannot choose the library: `RUST_DAOS_LIBDFS` counts only in the real environment.
+  A `.env` file cannot choose the library: `RUST_DAOS_LIBDFS` counts only in the real environment, and so do some
+  variables of the libraries below it, see [`.env` files](Environment_Variables.md#env-files-s3dlio_load_dotenv).
 - **To run:** 64-bit Linux, the DAOS client package (`daos-client`, 2.6 or 2.8), and a running `daos_agent`.
   A program that never uses a `daos://` URI needs neither.
 - The pool and a container of type POSIX must exist. s3dlio does not create or destroy containers:

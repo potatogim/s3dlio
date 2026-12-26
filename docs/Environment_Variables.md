@@ -32,12 +32,13 @@ Set `S3DLIO_LOAD_DOTENV=1` (or a path) to keep that behaviour.
 - **Any** environment variable can come from the file: `AWS_*`, `S3DLIO_*`, `AZURE_*`,
   `GOOGLE_*`, `RUST_LOG` and so on. (`S3DLIO_LOAD_DOTENV` itself cannot: it decides whether the file
   is read at all.) One exception, in builds with the feature `backend-daos`: `RUST_DAOS_LIBDFS`,
-  `FI_PROVIDER_PATH`, `NA_PLUGIN_PATH`, `UCX_MODULE_DIR`, `RDMAV_DRIVERS`, `IBV_DRIVERS`,
-  `HWLOC_PLUGINS_PATH`, `OPENSSL_CONF`, `OPENSSL_ENGINES` and `OPENSSL_MODULES` choose shared
-  libraries that the process loads, so they are never taken from a file. Set them in the real
-  environment; a file that has one gives a warning. The list covers the known libraries below the
-  DAOS client and cannot be proven complete: in a directory you do not trust, use
-  `S3DLIO_LOAD_DOTENV=0`.
+  `FI_PROVIDER_PATH`, `NA_PLUGIN_PATH`, everything that starts with `UCX_`, `RDMAV_DRIVERS`,
+  `IBV_DRIVERS`, `HWLOC_PLUGINS_PATH`, `OPENSSL_CONF`, `OPENSSL_ENGINES` and `OPENSSL_MODULES` can
+  choose shared libraries that the process loads, and `DAOS_AGENT_DRPC_DIR` chooses the DAOS agent,
+  so they are never taken from a file. Set them in the real environment; a file that has one gives a
+  warning. The list covers the known libraries below the DAOS client and cannot be proven complete:
+  in a directory you do not trust, use `S3DLIO_LOAD_DOTENV=0`. UCX also reads a `ucx.conf` in the
+  working directory by itself, which s3dlio cannot prevent.
 - **The real environment wins.** A variable that is already set (exported in the shell, set by the
   parent process, or set by the application before s3dlio ran) is **never overridden** by the file.
   The file only provides the variables that are missing.

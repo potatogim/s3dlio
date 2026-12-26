@@ -74,6 +74,8 @@
 //! s3dlio) can call [`load_env_file`] itself, or in Python load it with `python-dotenv`
 //! before `import s3dlio`.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -176,16 +178,20 @@ fn process_mode() -> &'static DotenvMode {
 }
 
 /// Variables that say which shared libraries this process loads: libdfs (the `daos` crate) and
-/// the plugins and drivers of the native libraries below it. They count only in the real
-/// environment. `s3-cli` reads the `.env` of the working directory by default, so a directory
-/// that someone else wrote could otherwise run its own code. Add the variable of any other
-/// library that a `daos://` operation can load.
+/// the plugins and drivers of the native libraries below it, and the one that says which DAOS
+/// agent it asks for its servers. They count only in the real environment. `s3-cli` reads the
+/// `.env` of the working directory by default, so a directory that someone else wrote could
+/// otherwise run its own code. Add the variable of any other library that a `daos://` operation
+/// can load. A `*` at the end stands for any rest of the name.
 #[cfg(feature = "backend-daos")]
 const NEVER_FROM_A_FILE: &[&str] = &[
     "RUST_DAOS_LIBDFS",
-    "FI_PROVIDER_PATH",   // libfabric
-    "NA_PLUGIN_PATH",     // Mercury
-    "UCX_MODULE_DIR",     // UCX
+    "DAOS_AGENT_DRPC_DIR", // directory of the agent's socket
+    "FI_PROVIDER_PATH",    // libfabric
+    "NA_PLUGIN_PATH",      // Mercury
+    // UCX: UCX_MODULE_DIR, newer versions UCX_PLUGIN_PATH too, and UCX_CONFIG_DIR, because the
+    // ucx.conf in that directory can set any of them.
+    "UCX_*",
     "RDMAV_DRIVERS",      // libibverbs
     "IBV_DRIVERS",        // libibverbs, older name
     "HWLOC_PLUGINS_PATH", // hwloc, through the psm3 provider of libfabric
@@ -196,36 +202,47 @@ const NEVER_FROM_A_FILE: &[&str] = &[
 #[cfg(not(feature = "backend-daos"))]
 const NEVER_FROM_A_FILE: &[&str] = &[];
 
+/// The variables of [`NEVER_FROM_A_FILE`] that are set now.
+fn guarded_vars() -> BTreeMap<OsString, OsString> {
+    std::env::vars_os()
+        .filter(|(name, _)| {
+            NEVER_FROM_A_FILE
+                .iter()
+                .any(|rule| match rule.strip_suffix('*') {
+                    Some(start) => name.as_encoded_bytes().starts_with(start.as_bytes()),
+                    None => name == rule,
+                })
+        })
+        .collect()
+}
+
 /// Run `load` (a `dotenvy` loader), then put the variables of [`NEVER_FROM_A_FILE`] back to what
 /// they were, also when `load` failed: it stops at a bad line but keeps what it set before that.
 /// Returns the result of `load` and the names of the variables the file tried to set.
-fn load_guarded<T>(
-    load: impl FnOnce() -> dotenvy::Result<T>,
-) -> (dotenvy::Result<T>, Vec<&'static str>) {
-    let real: Vec<_> = NEVER_FROM_A_FILE
-        .iter()
-        .map(|name| (*name, std::env::var_os(name)))
-        .collect();
+fn load_guarded<T>(load: impl FnOnce() -> dotenvy::Result<T>) -> (dotenvy::Result<T>, Vec<String>) {
+    let real = guarded_vars();
     let result = load();
     let mut ignored = Vec::new();
-    for (name, value) in real {
-        if std::env::var_os(name) != value {
-            match value {
-                Some(value) => std::env::set_var(name, value),
-                None => std::env::remove_var(name),
+    // A loader only sets variables, so what is set now has all that can differ.
+    for (name, value) in guarded_vars() {
+        let before = real.get(&name);
+        if before != Some(&value) {
+            match before {
+                Some(before) => std::env::set_var(&name, before),
+                None => std::env::remove_var(&name),
             }
-            ignored.push(name);
+            ignored.push(name.to_string_lossy().into_owned());
         }
     }
     (result, ignored)
 }
 
 /// What to tell the user about ignored variables; `None` when there are none.
-fn ignored_message(ignored: &[&str]) -> Option<String> {
+fn ignored_message(ignored: &[String]) -> Option<String> {
     (!ignored.is_empty()).then(|| {
         format!(
             "ignored {} from the .env file: a file must not choose the libraries this process \
-             loads; set it in the real environment",
+             loads or its DAOS agent; set it in the real environment",
             ignored.join(", ")
         )
     })
@@ -235,8 +252,8 @@ fn ignored_message(ignored: &[&str]) -> Option<String> {
 /// in the process environment is set. Variables that are already set keep their value.
 ///
 /// With the feature `backend-daos`, the variables that choose a shared library to load, such as
-/// `RUST_DAOS_LIBDFS`, are never taken from a file (`docs/Environment_Variables.md` lists them);
-/// a warning is logged when the file has one.
+/// `RUST_DAOS_LIBDFS`, or the DAOS agent are never taken from a file
+/// (`docs/Environment_Variables.md` lists them); a warning is logged when the file has one.
 ///
 /// This is the explicit way for an application to load a `.env` file (the default for
 /// library use is not to load one; see the module docs). It works whatever
@@ -252,7 +269,7 @@ pub fn load_env_file<P: AsRef<Path>>(path: P) -> Result<()> {
     result
 }
 
-fn load_file(path: &Path) -> (Result<()>, Vec<&'static str>) {
+fn load_file(path: &Path) -> (Result<()>, Vec<String>) {
     let (result, ignored) = load_guarded(|| dotenvy::from_path(path));
     let result = result.with_context(|| format!("loading env file {}", path.display()));
     (result, ignored)
@@ -477,13 +494,17 @@ mod tests {
         assert_eq!(apply_mode(&DotenvMode::Off), None);
     }
 
-    /// The variables that name code to load, for the tests below.
+    /// The variables that name code to load or the agent to ask, for the tests below.
     #[cfg(feature = "backend-daos")]
-    const DAOS_LIBRARY_VARS: [&str; 10] = [
+    const DAOS_LIBRARY_VARS: [&str; 14] = [
         "RUST_DAOS_LIBDFS",
+        "DAOS_AGENT_DRPC_DIR",
         "FI_PROVIDER_PATH",
         "NA_PLUGIN_PATH",
         "UCX_MODULE_DIR",
+        "UCX_PLUGIN_PATH",
+        "UCX_CONFIG_DIR", // its ucx.conf can set the two above
+        "UCX_A_SETTING_THIS_LIST_DOES_NOT_KNOW",
         "RDMAV_DRIVERS",
         "IBV_DRIVERS",
         "HWLOC_PLUGINS_PATH",
@@ -518,9 +539,9 @@ mod tests {
             }
             std::env::remove_var("S3DLIO_DAOS_UNIT_PLAIN");
             assert_eq!(load_env_file(file).is_ok(), loads, "{file:?}");
-            for name in DAOS_LIBRARY_VARS {
-                assert_eq!(std::env::var_os(name), None, "{name} from {file:?}");
-            }
+            let mut planted = DAOS_LIBRARY_VARS.to_vec();
+            planted.retain(|name| std::env::var_os(name).is_some());
+            assert!(planted.is_empty(), "{planted:?} from {file:?}");
             assert_eq!(
                 std::env::var("S3DLIO_DAOS_UNIT_PLAIN").unwrap(),
                 "from-file"
@@ -543,16 +564,22 @@ mod tests {
         let _restore = EnvRestore::capture(&DAOS_LIBRARY_VARS);
         let dir = ScratchDir::new("daosreal");
         let file = dir.path().join("lib.env");
-        fs::write(&file, "RUST_DAOS_LIBDFS=/planted\n").unwrap();
+        fs::write(
+            &file,
+            "RUST_DAOS_LIBDFS=/planted\nUCX_CONFIG_DIR=/planted\n",
+        )
+        .unwrap();
         for name in DAOS_LIBRARY_VARS {
             std::env::remove_var(name);
         }
         std::env::set_var("RUST_DAOS_LIBDFS", "/real/libdfs.so");
+        std::env::set_var("UCX_CONFIG_DIR", "/real/ucx");
 
         assert_eq!(apply_mode(&DotenvMode::File(file)), None);
         assert_eq!(
             std::env::var("RUST_DAOS_LIBDFS").unwrap(),
             "/real/libdfs.so"
         );
+        assert_eq!(std::env::var("UCX_CONFIG_DIR").unwrap(), "/real/ucx");
     }
 }

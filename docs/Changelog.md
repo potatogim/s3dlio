@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added — `daos://` backend (feature `backend-daos`)
+
+`daos://pool/container/path` reads and writes files of a DAOS POSIX container through `libdfs`: get, range get,
+`get_into`, head, stat, put, streaming writer, list, delete and directories, in the Rust API, Python and `s3-cli`. The
+feature is off by default and not in the PyPI wheels. Building needs no DAOS: the library is loaded at run time.
+The Python 3.11 and 3.12 wheels passed a functional test on DAOS 2.6.4 and 2.8.1, and the 3.13 wheel on 2.8.1. An
+earlier build was also tried with replicated and erasure-coded containers and with servers failing. A `put` over an
+existing object deletes it and makes a new one, because DAOS 2.6.4 can keep the old length of an erasure-coded object
+that is emptied and rewritten while servers are missing. See [DAOS.md](DAOS.md) for this, the measured speed and the
+other results.
+
+- `S3DLIO_DAOS_MAX_IN_FLIGHT` defaults to two calls per core, at most 64: with many more calls than cores DAOS clients
+  spend their time waiting for each other.
+
 ### Fixed — `s3-cli list` could hang when the store logged a message
 
 `list` held the lock of standard output for the whole listing. Log messages go to standard output as well, so

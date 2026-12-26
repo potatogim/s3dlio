@@ -282,6 +282,8 @@ pub enum Scheme {
     S3,
     Azure,
     Gcs,
+    /// `daos://pool/container/path`: a file in a DAOS POSIX container.
+    Daos,
     Unknown,
 }
 /// Object properties for metadata update operations
@@ -359,6 +361,8 @@ pub fn infer_scheme(uri: &str) -> Scheme {
         Scheme::Azure
     } else if uri.starts_with("gs://") || uri.starts_with("gcs://") {
         Scheme::Gcs
+    } else if uri.starts_with("daos://") {
+        Scheme::Daos
     } else {
         Scheme::Unknown
     }
@@ -371,6 +375,7 @@ fn provider_for_uri(uri: &str) -> &'static str {
         Scheme::S3 => "s3",
         Scheme::Azure => "az",
         Scheme::Gcs => "gs",
+        Scheme::Daos => "daos",
         Scheme::File => "file",
         Scheme::Direct => "direct",
         Scheme::Unknown => "unknown",
@@ -4790,6 +4795,19 @@ fn s3_per_endpoint_store(endpoint_url: String) -> Result<Box<dyn ObjectStore>> {
     })
 }
 
+/// The `daos://` store of every factory, or which feature this build lacks. Building it loads no
+/// DAOS library and connects to nothing: that happens on the first operation.
+fn daos_store() -> Result<Box<dyn ObjectStore>> {
+    #[cfg(feature = "backend-daos")]
+    {
+        Ok(Box::new(crate::daos_store::DaosObjectStore::new()))
+    }
+    #[cfg(not(feature = "backend-daos"))]
+    {
+        bail!("DAOS backend is not enabled in this build. Rebuild with feature 'backend-daos'.")
+    }
+}
+
 /// The S3 store for `uri`: a per-endpoint store when the URI names a server
 /// (`s3://host:port/...`), the process-wide-client store otherwise.  Used by
 /// the factories that return a store for a URI, so none of them can hand back
@@ -5072,6 +5090,7 @@ pub fn store_for_uri_with_logger(
                 bail!("GCS backend is not enabled in this build. Rebuild with feature 'backend-gcs' or 'full-backends'.")
             }
         }
+        Scheme::Daos => daos_store()?,
         Scheme::Unknown => bail!("Unable to infer backend from URI: {uri}"),
     };
 
@@ -5156,6 +5175,7 @@ pub fn store_for_uri_with_config_and_logger(
                 bail!("GCS backend is not enabled in this build. Rebuild with feature 'backend-gcs' or 'full-backends'.")
             }
         }
+        (Scheme::Daos, _) => daos_store()?,
         (Scheme::Unknown, _) => bail!("Unable to infer backend from URI: {uri}"),
     };
 
@@ -5211,6 +5231,7 @@ pub fn direct_io_store_for_uri_with_logger(
                 bail!("GCS backend is not enabled in this build. Rebuild with feature 'backend-gcs' or 'full-backends'.")
             }
         }
+        Scheme::Daos => daos_store()?,
         Scheme::Unknown => bail!("Unable to infer backend from URI: {uri}"),
     };
 
@@ -5266,6 +5287,7 @@ pub fn high_performance_store_for_uri_with_logger(
                 bail!("GCS backend is not enabled in this build. Rebuild with feature 'backend-gcs' or 'full-backends'.")
             }
         }
+        Scheme::Daos => daos_store()?,
         Scheme::Unknown => bail!("Unable to infer backend from URI: {uri}"),
     };
 
@@ -5374,6 +5396,7 @@ pub fn store_for_uri_with_high_performance_cloud_and_logger(
                 bail!("GCS backend is not enabled in this build. Rebuild with feature 'backend-gcs' or 'full-backends'.")
             }
         }
+        Scheme::Daos => daos_store()?,
         Scheme::Unknown => bail!("Unable to infer backend from URI: {uri}"),
     };
 
@@ -6091,6 +6114,37 @@ mod s3_object_store_tests {
             infer_scheme("gs://bucket/mirror/acct.blob.core.windows.net/file.dat"),
             Scheme::Gcs
         );
+    }
+
+    /// Every factory routes `daos://` to its store, or says which feature is missing. Building
+    /// the store touches no DAOS library, so this holds on a machine without one.
+    #[test]
+    fn every_factory_knows_daos_uris() {
+        let uri = "daos://pool/cont/key";
+        assert_eq!(provider_for_uri(uri), "daos");
+        let results = [
+            ("store_for_uri", store_for_uri(uri)),
+            (
+                "store_for_uri_with_config",
+                store_for_uri_with_config(uri, None),
+            ),
+            ("direct_io_store_for_uri", direct_io_store_for_uri(uri)),
+            (
+                "high_performance_store_for_uri",
+                high_performance_store_for_uri(uri),
+            ),
+            (
+                "store_for_uri_with_high_performance_cloud",
+                store_for_uri_with_high_performance_cloud(uri),
+            ),
+        ];
+        for (factory, result) in results {
+            let compiled = cfg!(feature = "backend-daos");
+            assert_eq!(result.is_ok(), compiled, "{factory}");
+            if let Err(e) = result {
+                assert!(e.to_string().contains("'backend-daos'"), "{factory}: {e:#}");
+            }
+        }
     }
 
     #[test]

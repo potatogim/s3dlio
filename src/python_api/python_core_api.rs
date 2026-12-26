@@ -3046,8 +3046,8 @@ pub fn get_many(
                     .map(|(u, b)| (u, PyBytesView::new(b)))
                     .collect())
             }
-            Scheme::Azure | Scheme::Gcs => {
-                // Every Azure/GCS store's `get` takes the FULL object URI (#242), so each read
+            Scheme::Azure | Scheme::Gcs | Scheme::Daos => {
+                // Every one of these stores' `get` takes the FULL object URI (#242), so each read
                 // is handed the URI as written. Submit to global runtime (io_uring pattern —
                 // never calls block_on).
                 let logger = global_logger();

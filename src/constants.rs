@@ -614,6 +614,7 @@ pub const SCHEME_DIRECT: &str = "direct://";
 pub const SCHEME_S3: &str = "s3://";
 pub const SCHEME_AZURE: &str = "az://";
 pub const SCHEME_GCS: &str = "gs://";
+pub const SCHEME_DAOS: &str = "daos://";
 
 /// File I/O operation modes
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

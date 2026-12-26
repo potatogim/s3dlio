@@ -66,10 +66,12 @@ fn strip_uri_scheme(uri: &str) -> String {
 }
 
 /// `true` for the URIs of the stores that have real directories (`file://`,
-/// `direct://`); `false` for object stores, where `mkdir` / `rmdir` are no-ops
-/// (issue #229).
+/// `direct://`, `daos://`); `false` for object stores, where `mkdir` / `rmdir` are
+/// no-ops (issue #229).
 fn is_filesystem_uri(uri: &str) -> bool {
-    uri.starts_with("file://") || uri.starts_with("direct://")
+    ["file://", "direct://", "daos://"]
+        .iter()
+        .any(|scheme| uri.starts_with(scheme))
 }
 
 /// Get a numeric thread identifier for logging.
@@ -805,7 +807,7 @@ impl ObjectStore for LoggedObjectStore {
     // * `pre_stat_objects`: not overridden; the default stats through this wrapper
     //   (one HEAD row per URI). `pre_stat_and_cache` additionally hands the sizes
     //   to the inner store's cache (`seed_size_cache`) without a request.
-    // * `rmdir` on `file://` / `direct://`: recorded as ONE `DELETE_PREFIX` row on
+    // * `rmdir` on `file://` / `direct://` / `daos://`: recorded as ONE `DELETE_PREFIX` row on
     //   the directory URI (bytes 0, count 0, no first byte, the error on failure),
     //   recursive or not, exactly as `delete_prefix` is, so a whole tree removed
     //   through s3dlio is never missing from the log (issue #228). `DELETE_PREFIX` is
@@ -938,8 +940,8 @@ impl ObjectStore for LoggedObjectStore {
 
         // Same shape as `delete_prefix`: the directory URI, bytes 0, count 0 (the
         // number of entries removed is not known), no first_byte. Recorded whether
-        // the removal succeeds or fails, recursive or not (issue #228), on file://
-        // and direct:// -- the stores where a directory really is removed.
+        // the removal succeeds or fails, recursive or not (issue #228), on file://,
+        // direct:// and daos:// -- the stores where a directory really is removed.
         self.log_operation("DELETE_PREFIX", uri, 0, 0, start, None, end, error);
 
         result
@@ -981,6 +983,17 @@ impl ObjectStore for LoggedObjectStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `rmdir` that removes a directory must leave a row (#228); a no-op must not (#229).
+    #[test]
+    fn stores_with_real_directories_are_known() {
+        for uri in ["file:///d", "direct:///d", "daos://pool/cont/d"] {
+            assert!(is_filesystem_uri(uri), "{uri}");
+        }
+        for uri in ["s3://bucket/d", "az://account/cont/d", "gs://bucket/d"] {
+            assert!(!is_filesystem_uri(uri), "{uri}");
+        }
+    }
 
     #[test]
     fn test_extract_endpoint() {

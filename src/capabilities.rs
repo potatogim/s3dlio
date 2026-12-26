@@ -14,8 +14,8 @@
 //!   real I/O, never here.
 //!
 //! The URI is checked with the crate-internal structural parsers in this module
-//! (`parse_s3_uri_pure`, `parse_azure_uri_pure`, `parse_gs_uri_pure`), which read nothing but
-//! their argument. They are the single structural implementation, and every gated parser
+//! (`parse_s3_uri_pure`, `parse_azure_uri_pure`, `parse_gs_uri_pure`, `parse_daos_uri_pure`),
+//! which read nothing but their argument. They are the single structural implementation, and every gated parser
 //! delegates to them: `s3_utils::parse_s3_uri_full` and `classify_s3_first_segment` (which add
 //! only the one-shot warning about a retired environment variable), `parse_gcs_uri`
 //! (`google_gcs_client`), and `parse_azure_uri` in
@@ -49,7 +49,7 @@ use crate::s3_utils::{S3FirstSegment, S3UriComponents};
 #[non_exhaustive]
 pub struct Capabilities {
     /// The provider named by the URI: `"s3"`, `"az"`, `"gs"` (for `gs://` and `gcs://`),
-    /// `"file"`, `"direct"` or `"unknown"`.
+    /// `"file"`, `"direct"`, `"daos"` or `"unknown"`.
     pub provider: &'static str,
     /// The caller-buffer GET (`get_into`) is available.
     pub get_into: bool,
@@ -79,6 +79,10 @@ const AZURE_COMPILED: bool = cfg!(feature = "backend-azure");
 /// True when native GCS on the official pinned SDK is compiled in.
 const GCS_OFFICIAL_COMPILED: bool = cfg!(feature = "backend-gcs");
 
+/// True when the DAOS store is compiled in (the DAOS client library itself is looked for on the
+/// first operation, so it plays no part here).
+const DAOS_COMPILED: bool = cfg!(feature = "backend-daos");
+
 /// Report what this build supports for `uri`, without credentials, a client or a runtime.
 ///
 /// | scheme | `get_into` / `head` |
@@ -86,6 +90,7 @@ const GCS_OFFICIAL_COMPILED: bool = cfg!(feature = "backend-gcs");
 /// | `s3://` | true (native-backend builds) |
 /// | `az://`, Azure blob host | true only when `backend-azure` is compiled |
 /// | `gs://`, `gcs://` | true only with `backend-gcs` (the official SDK) |
+/// | `daos://` | true only when `backend-daos` is compiled |
 /// | `file://`, `direct://` | true (every build: the local file stores do not depend on a backend) |
 /// | unknown scheme | provider `"unknown"`, false |
 /// | any `arrow-backend` build | false (except `file://` and `direct://`, above) |
@@ -118,6 +123,11 @@ pub fn object_capabilities(uri: &str) -> Result<Capabilities> {
             parse_gs_uri_pure(uri)?;
             let on = NATIVE_BACKENDS && GCS_OFFICIAL_COMPILED;
             Ok(Capabilities::new("gs", on, on))
+        }
+        Scheme::Daos => {
+            parse_daos_uri_pure(uri)?;
+            let on = NATIVE_BACKENDS && DAOS_COMPILED;
+            Ok(Capabilities::new("daos", on, on))
         }
         // The local file stores implement both operations whatever backend is compiled (#295).
         Scheme::File => Ok(Capabilities::new("file", true, true)),
@@ -527,6 +537,68 @@ pub(crate) fn parse_gs_uri_pure(uri: &str) -> Result<(String, String)> {
     Ok((bucket.to_string(), object_path.to_string()))
 }
 
+// ============================================================================
+// DAOS
+// ============================================================================
+
+/// Longest name of one path segment, in bytes (`DFS_MAX_NAME`).
+const DAOS_MAX_NAME: usize = 255;
+/// Paths of this many bytes or more, counted with their leading `/`, are refused
+/// (`DFS_MAX_PATH`, which includes the terminating NUL).
+const DAOS_MAX_PATH: usize = 4096;
+
+/// Split `daos://pool/container[/path]` into `(pool, container, path)`.
+///
+/// `pool` and `container` are labels or UUIDs, passed on as written. `path` is what follows the
+/// `/` after the container, exactly as written: nothing is decoded, `?`, `#` and `%` are name
+/// bytes. An empty path is the container root; a path that ends in `/` can only name a
+/// directory (whether that is allowed is up to the operation).
+///
+/// A path that libdfs or a client would normalise is refused instead (an empty, `.` or `..`
+/// segment), because a listing would then return URIs that differ from the ones the caller
+/// builds.
+///
+/// # Errors
+///
+/// A URI without the `daos://` prefix, an empty pool or container, a NUL byte anywhere, a segment
+/// as above or longer than 255 bytes, and a path longer than libdfs takes.
+pub(crate) fn parse_daos_uri_pure(uri: &str) -> Result<(&str, &str, &str)> {
+    let rest = uri
+        .strip_prefix("daos://")
+        .ok_or_else(|| anyhow!("Invalid DAOS URI (expected daos:// prefix): {uri}"))?;
+    let (pool, rest) = rest.split_once('/').unwrap_or((rest, ""));
+    let (container, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if pool.is_empty() || container.is_empty() {
+        bail!("Invalid DAOS URI (expected daos://pool/container/path): {uri}");
+    }
+    if uri.contains('\0') {
+        bail!("Invalid DAOS URI (NUL byte): {uri:?}");
+    }
+    if path.is_empty() {
+        return Ok((pool, container, path));
+    }
+    let names = path.strip_suffix('/').unwrap_or(path);
+    if names.len() + 1 >= DAOS_MAX_PATH {
+        bail!(
+            "Invalid DAOS URI (the path is {} bytes, the limit is {}): {uri}",
+            names.len() + 1,
+            DAOS_MAX_PATH - 1
+        );
+    }
+    for name in names.split('/') {
+        if matches!(name, "" | "." | "..") {
+            bail!("Invalid DAOS URI (empty, '.' or '..' path segment): {uri}");
+        }
+        if name.len() > DAOS_MAX_NAME {
+            bail!(
+                "Invalid DAOS URI (a name of {} bytes, the limit is {DAOS_MAX_NAME}): {uri}",
+                name.len()
+            );
+        }
+    }
+    Ok((pool, container, path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,6 +683,103 @@ mod tests {
                 "{uri}"
             );
         }
+    }
+
+    fn expect_daos() -> bool {
+        cfg!(all(
+            feature = "backend-daos",
+            feature = "native-backends",
+            not(feature = "arrow-backend")
+        ))
+    }
+
+    #[test]
+    fn daos_reports_per_build() {
+        for uri in [
+            "daos://pool/cont/key",
+            "daos://pool/cont/dir/",
+            "daos://pool/cont/",
+            "daos://pool/cont",
+            "daos://9d5a9a3e-0f5c-4a0e-9d4c-000000000001/cont/a/b",
+        ] {
+            assert_eq!(
+                caps(uri),
+                Capabilities {
+                    provider: "daos",
+                    get_into: expect_daos(),
+                    head: expect_daos()
+                },
+                "{uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_daos_uris_are_errors() {
+        let long_name = format!("daos://pool/cont/{}", "n".repeat(256));
+        // 16 segments of 255 bytes with their slashes: 4096 bytes, one more than libdfs takes.
+        let long_path = format!(
+            "daos://pool/cont{}",
+            format!("/{}", "n".repeat(255)).repeat(16)
+        );
+        for uri in [
+            "daos://",
+            "daos:///",
+            "daos://pool",
+            "daos://pool/",
+            "daos:///cont/key",
+            "daos://pool//key",
+            "daos://pool/cont//",
+            "daos://pool/cont//key",
+            "daos://pool/cont/a//b",
+            "daos://pool/cont/a//",
+            "daos://pool/cont/.",
+            "daos://pool/cont/..",
+            "daos://pool/cont/./a",
+            "daos://pool/cont/a/../b",
+            "daos://pool/cont/a/..",
+            "daos://pool/cont/a\0b",
+            "daos://po\0ol/cont/a",
+            "daos://pool/co\0nt/a",
+            long_name.as_str(),
+            long_path.as_str(),
+        ] {
+            assert!(
+                object_capabilities(uri).is_err(),
+                "{uri:?} is malformed and must be an error"
+            );
+        }
+    }
+
+    #[test]
+    fn daos_names_are_literal_up_to_the_limits() {
+        let name = "n".repeat(255);
+        // 4095 bytes with the leading slash: the longest path libdfs takes.
+        let path = format!("{}/{}", vec![name.as_str(); 15].join("/"), "n".repeat(254));
+        assert_eq!(path.len() + 1, 4095);
+        for key in [
+            "",
+            "a",
+            "dir/",
+            "a%2Fb/c%20d",
+            "what?/x#y",
+            "...",
+            ".hidden/..x",
+            " leading and trailing ",
+            "\u{d55c}\u{ae00}",
+            name.as_str(),
+            path.as_str(),
+        ] {
+            assert_eq!(
+                parse_daos_uri_pure(&format!("daos://pool/cont/{key}")).expect(key),
+                ("pool", "cont", key)
+            );
+        }
+        assert_eq!(
+            parse_daos_uri_pure("daos://pool/cont").expect("root"),
+            ("pool", "cont", "")
+        );
+        assert!(parse_daos_uri_pure("file:///pool/cont/x").is_err());
     }
 
     #[test]

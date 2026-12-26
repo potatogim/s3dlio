@@ -238,6 +238,9 @@ pub fn dataset_for_uri_with_options(
             // TODO: Implement GCS dataset
             anyhow::bail!("GCS datasets not yet implemented")
         }
+        crate::object_store::Scheme::Daos => {
+            anyhow::bail!("DAOS datasets not yet implemented")
+        }
         crate::object_store::Scheme::Unknown => {
             anyhow::bail!("Unable to infer dataset type from URI: {}", uri)
         }

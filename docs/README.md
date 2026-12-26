@@ -15,6 +15,7 @@ These are the main user-facing guides:
 |----------|-------------|
 | **[CLI_GUIDE.md](CLI_GUIDE.md)** | Command-line interface reference (`s3-cli`) |
 | **[PYTHON_API_GUIDE.md](PYTHON_API_GUIDE.md)** | Python API reference and examples |
+| **[DAOS.md](DAOS.md)** | The `daos://` backend (feature `backend-daos`): build, setup and behaviour |
 | **[Changelog.md](Changelog.md)** | Complete release history (v0.7.0 → v0.9.86) |
 | **[HTTP2_ALPN_INVESTIGATION.md](HTTP2_ALPN_INVESTIGATION.md)** | HTTP/2 support: modes, routing logic, ALPN findings, and the `tls_test_server` test harness |
 | **[AIStore_307_Redirect_Proposal.md](AIStore_307_Redirect_Proposal.md)** | Design rationale for HTTP 307 redirect support (NVIDIA AIStore) |

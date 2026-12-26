@@ -48,6 +48,7 @@ fn prepare() -> (u16, s3_get_into_support::mock::MockS3State) {
             "GOOGLE_APPLICATION_CREDENTIALS",
             "/nonexistent/s3dlio-caller-buffer-capabilities.json",
         );
+        std::env::set_var("RUST_DAOS_LIBDFS", "/nonexistent/libdfs.so");
         #[cfg(feature = "backend-azure")]
         support::azure();
     });
@@ -157,6 +158,19 @@ async fn file_and_direct_are_supported_in_both_places() {
             .unwrap_or_else(|e| panic!("{uri}: {e:#}"));
         assert_eq!(dst, [1u8; 4]);
     }
+}
+
+/// `daos://` is supported exactly in a build with the feature. The library is pointed at a file
+/// that does not exist: a supported store then fails loading it, which is not `Unsupported`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daos_capability_matches_the_store() {
+    prepare();
+    let uri = "daos://pool/container/key";
+    let caps = object_capabilities(uri).expect("caps");
+    let compiled = cfg!(feature = "backend-daos");
+    assert_eq!((caps.get_into, caps.head), (compiled, compiled));
+    assert_eq!(store_for_uri(uri).is_ok(), compiled);
+    assert_agree(uri).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

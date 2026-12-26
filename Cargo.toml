@@ -103,6 +103,10 @@ libc        = "^0.2"
 hdf5-metno = { version = "^0.12", optional = true }
 hdf5-metno-sys = { version = "^0.11", optional = true }
 
+# DAOS (libdfs) client for daos:// URIs. Loads libdfs.so at run time (dlopen), so building needs
+# no DAOS installation. Pure Rust, no C build step.
+daos = { version = "0.2", optional = true }
+
 # -------- Python bindings ----------
 # pyo3 must be >= 0.29.3 (issue #298): 0.29.0-0.29.2 carry the PyEval_RestoreThread guard
 # (PyO3 #6085) but not the follow-up fix (#6404); together they make a daemon thread that re-takes
@@ -222,6 +226,7 @@ backend-aws = []
 backend-azure = ["dep:azure_core", "dep:azure_identity", "dep:azure_storage_blob"]
 azure-client-certificate = ["backend-azure", "azure_identity/client_certificate"]  # client-certificate credential for Azure; links OpenSSL (not in full-backends / the default wheel)
 backend-gcs = ["dep:google-cloud-storage", "dep:google-cloud-gax", "dep:google-cloud-gax-internal", "dep:google-cloud-auth"]
+backend-daos = ["dep:daos"]  # daos:// through libdfs; needs the DAOS client at run time (not in default, full-backends or the wheels)
 full-backends = ["backend-aws", "backend-azure", "backend-gcs"]
 arrow-backend = ["dep:object_store", "dep:url"]  # Apache Arrow object_store backend -- mutually exclusive with native-backends, see note above
 parquet       = []  # no-op: always compiled; kept for backward compatibility
@@ -238,6 +243,10 @@ extension-module = ["dep:pyo3", "dep:pyo3-async-runtimes"]     # suppresses the 
 # async runtime so a test can run code between "the call was made" and "its first poll". Never in `default`, never
 # in the PyPI wheels; the publish workflow asserts the released wheels do not contain it.
 test-hooks = []
+
+# TEST BUILDS ONLY: the in-memory libdfs of the `daos` crate, so the daos:// tests run without a DAOS system. Never
+# in `default`, never in the PyPI wheels.
+daos-mock = ["backend-daos", "daos/mock"]
 
 test-npy-09 = []                     # Test ndarray-npy 0.9 API compatibility (temporary for testing)
 

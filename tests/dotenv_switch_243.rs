@@ -1116,3 +1116,30 @@ fn direct_bounce_config_first_call_sees_the_file() {
         "{p:?}"
     );
 }
+
+/// `s3-cli` reads the working directory's `.env` by default, so that file must not choose the
+/// library `daos://` loads: a downloaded directory could then run its own code.
+#[cfg(feature = "backend-daos")]
+#[test]
+fn s3_cli_never_takes_the_daos_library_from_dotenv() {
+    let dir = scratch("cli-daos-library");
+    let planted = dir.join("planted-libdfs.so");
+    std::fs::write(
+        dir.join(".env"),
+        format!("RUST_DAOS_LIBDFS={}\n", planted.display()),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_s3-cli"))
+        .args(["ls", "daos://pool/cont/"])
+        .current_dir(&dir)
+        .env_remove("RUST_DAOS_LIBDFS")
+        .env_remove("S3DLIO_LOAD_DOTENV")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("planted-libdfs.so"), "{stderr}");
+    assert!(
+        stderr.contains("RUST_DAOS_LIBDFS") && stderr.contains("ignored"),
+        "the ignored line is reported: {stderr}"
+    );
+}

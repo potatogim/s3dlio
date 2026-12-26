@@ -252,6 +252,7 @@ s3dlio provides unified storage operations across all backends with consistent U
 - **🌐 Google Cloud Storage**: `gs://bucket/prefix/` or `gcs://bucket/prefix/` - Production ready with **RangeEngine** and full ObjectStore integration
 - **📁 Local File System**: `file:///path/to/directory/` - High-speed local file operations with **RangeEngine** support
 - **⚡ DirectIO**: `direct:///path/to/directory/` - Bypass OS cache for maximum I/O performance with **RangeEngine**
+- **DAOS** (new, off by default): `daos://pool/container/path` - Files of a DAOS POSIX container through `libdfs`. Build with `--features backend-daos`; not in the PyPI wheels, tested on DAOS 2.6.4 and 2.8.1 — [see guide](docs/DAOS.md)
 
 ### Concurrent Range GET Performance Features
 Concurrent range downloads hide network latency by parallelizing HTTP range requests.

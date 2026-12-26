@@ -323,6 +323,21 @@ jobs:
       - name: Test (Rust - delete_batch GCS/Azure grouping)
         run: cargo test --release --lib --offline --features backend-gcs,backend-azure delete_batch
 
+      # The daos:// backend is off by default, so nothing else in CI compiles it. Clippy runs
+      # without the mock, as a user builds it. The tests use the in-memory libdfs of the `daos`
+      # crate (no DAOS on the runner); each named one is its own process on purpose.
+      - name: Clippy (Rust - backend-daos)
+        run: cargo clippy --lib --bins --examples --features backend-daos --offline -- -D warnings
+
+      - name: Test (Rust - backend-daos)
+        run: |
+          cargo test --release --offline --features daos-mock --lib -- daos
+          cargo test --release --offline --features daos-mock --bin s3-cli -- daos ls_holds
+          cargo test --release --offline --features daos-mock --test daos_zero_copy \
+            --test daos_fork --test daos_no_library
+          cargo test --release --offline --features daos-mock \
+            --test caller_buffer_store_capabilities --test dotenv_switch_243 -- daos
+
       # The Apache Arrow object_store backend (#207).  `arrow-backend` and
       # `native-backends` are mutually exclusive, so it is built in isolation
       # with --no-default-features (never --all-features).  Nothing else in CI

@@ -31,7 +31,13 @@ Set `S3DLIO_LOAD_DOTENV=1` (or a path) to keep that behaviour.
 
 - **Any** environment variable can come from the file: `AWS_*`, `S3DLIO_*`, `AZURE_*`,
   `GOOGLE_*`, `RUST_LOG` and so on. (`S3DLIO_LOAD_DOTENV` itself cannot: it decides whether the file
-  is read at all.)
+  is read at all.) One exception, in builds with the feature `backend-daos`: `RUST_DAOS_LIBDFS`,
+  `FI_PROVIDER_PATH`, `NA_PLUGIN_PATH`, `UCX_MODULE_DIR`, `RDMAV_DRIVERS`, `IBV_DRIVERS`,
+  `HWLOC_PLUGINS_PATH`, `OPENSSL_CONF`, `OPENSSL_ENGINES` and `OPENSSL_MODULES` choose shared
+  libraries that the process loads, so they are never taken from a file. Set them in the real
+  environment; a file that has one gives a warning. The list covers the known libraries below the
+  DAOS client and cannot be proven complete: in a directory you do not trust, use
+  `S3DLIO_LOAD_DOTENV=0`.
 - **The real environment wins.** A variable that is already set (exported in the shell, set by the
   parent process, or set by the application before s3dlio ran) is **never overridden** by the file.
   The file only provides the variables that are missing.
@@ -758,6 +764,24 @@ sai3-bench util ls gs://testbucket/
 # The same with a full URL
 export GCS_ENDPOINT_URL=http://localhost:4443
 ```
+
+## DAOS Configuration
+
+Only in a build with the `backend-daos` feature (not in the PyPI wheels); see [DAOS](DAOS.md). The
+`S3DLIO_DAOS_*` variables are read once, by the first `daos://` operation. An unusable value is an error of
+that operation.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `CRT_MRC_ENABLE` | (DAOS decides) | Read by the DAOS client library, not by s3dlio. Set it to `0` in the environment that starts the process: multi-threaded programs have crashed with the memory-registration cache on. |
+| `RUST_DAOS_LIBDFS` | `libdfs.so` | Path or name of the DAOS client library to load. Real environment only, never from a `.env` file. |
+| `S3DLIO_DAOS_SYS_NAME` | (DAOS default) | Name of the DAOS system to connect to. |
+| `S3DLIO_DAOS_AUTO_INIT` | `1` | `0`: a `daos://` operation does not initialise DAOS itself; it is an error until the program has called `daos_init()`. |
+| `S3DLIO_DAOS_MAX_IN_FLIGHT` | 2 per core, at most `64` | How many libdfs operations run at once in the process (1 to 65536). The cores are those the process may use (affinity and cgroup limits count). Many more calls than cores make DAOS much slower, see [DAOS](DAOS.md#performance). |
+| `S3DLIO_DAOS_GET_INTO_CHUNK_MB` | `16` | How much `get_into` reads at a time, in MiB (1 to 1024). Between two pieces other tasks of the thread run and a dropped read stops. |
+| `S3DLIO_DAOS_DIR_CACHE` | (crate default) | Open directories kept per container, to look up paths faster. `0` turns the cache off. |
+| `S3DLIO_DAOS_WARN` | `1` | `0`: do not print the warnings of the DAOS initialisation to stderr. They are still logged. |
+| `S3DLIO_DAOS_REQUIRE_MRC_OFF` | `0` | `1`: refuse every `daos://` operation unless the memory-registration cache is known to be off. |
 
 ## Test and Release-Validation Variables
 

@@ -573,6 +573,7 @@ fn is_storage_uri(path_or_uri: &str) -> bool {
         || path_or_uri.starts_with("azure://")
         || path_or_uri.starts_with("file://")
         || path_or_uri.starts_with("direct://")
+        || path_or_uri.starts_with("daos://")
 }
 
 /// Strip visual thousands-separator characters from a human-readable number string.
@@ -784,6 +785,13 @@ fn main() -> std::process::ExitCode {
         eprintln!(
             "warning: {pending} AbortMultipartUpload request(s) were not delivered before exit"
         );
+    }
+    // Close the DAOS containers and disconnect from their pools (nothing without `daos://`).
+    #[cfg(feature = "backend-daos")]
+    if let Err(e) =
+        s3dlio::daos_store::DaosObjectStore::new().shutdown(std::time::Duration::from_secs(5))
+    {
+        eprintln!("warning: {:#}", s3dlio::sanitized_error(&e));
     }
     code
 }
@@ -2431,7 +2439,7 @@ async fn put_many_cmd(
 mod tests {
     use super::{
         build_s3_endpoint_uris, build_s3_host_root_uris, extract_container_name, generic_list_cmd,
-        parse_human_count, parse_human_size, parse_jobs, Cli, Command,
+        is_storage_uri, parse_human_count, parse_human_size, parse_jobs, Cli, Command,
     };
     use clap::Parser;
     use s3dlio::constants::MAX_JOBS;
@@ -2451,6 +2459,13 @@ mod tests {
         run(generic_list_cmd(&uri, false, None, false))
             .await
             .expect("ls of an empty directory");
+    }
+
+    /// `cp` tells a storage URI from a local path by this.
+    #[test]
+    fn a_daos_uri_is_a_storage_uri() {
+        assert!(is_storage_uri("daos://pool/cont/dir/object"));
+        assert!(!is_storage_uri("daos/pool/cont"));
     }
 
     // ------------------------------------------------------------------

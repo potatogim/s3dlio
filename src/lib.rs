@@ -88,6 +88,8 @@ pub mod azure_client;
 #[cfg(feature = "backend-azure")]
 pub mod azure_credential; // Azure credential selection (#253)
 pub mod checkpoint;
+#[cfg(feature = "backend-daos")]
+pub mod daos_store; // daos:// through libdfs
 pub mod data_gen;
 pub mod data_gen_alt; // Alternative data generation with ChaCha20
 pub mod data_loader;

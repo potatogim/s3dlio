@@ -24,7 +24,8 @@ other results.
 
 `s3dlio.integrations.dlio` sent every object from the multipart threshold on (32 MiB by default) to `MultipartUploadWriter`,
 which takes `s3://` only, so `file://`, `direct://`, `az://` and `gs://` failed with "URI must start with s3://". Those
-schemes now use `put_bytes`, whatever the size. New test: `python/tests/test_dlio_storage_non_s3_schemes.py`.
+schemes now use `put_bytes`, whatever the size. The adapters also accept `daos://`. New test:
+`python/tests/test_dlio_storage_non_s3_schemes.py`.
 
 ### Fixed — `s3-cli list` could hang when the store logged a message
 

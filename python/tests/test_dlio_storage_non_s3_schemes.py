@@ -1,8 +1,9 @@
 """The DLIO storage integrations with URIs that are not ``s3://``.
 
 ``MultipartUploadWriter`` takes ``s3://`` URIs only, but both integrations handed it every object
-from the multipart threshold on, so a large object on ``file://``, ``direct://``, ``az://`` or
-``gs://`` failed with "URI must start with s3://".
+from the multipart threshold on, so a large object on ``file://``, ``direct://``, ``az://``,
+``gs://`` or ``daos://`` failed with "URI must start with s3://". And ``S3dlioStorage._make_uri``
+did not know ``daos://``: it put the storage root in front of a full URI.
 
 ``file://`` stands for all of them here: it takes the same path and needs no server.
 ``dlio_benchmark`` is not a dependency of this repo; its import surface is faked the same way as
@@ -55,7 +56,7 @@ def test_a_large_object_reaches_a_backend_without_multipart(tmp_path, storage_cl
 
 
 @pytest.mark.parametrize("storage_cls", STORAGES)
-@pytest.mark.parametrize("scheme", ["az", "gs", "direct"])
+@pytest.mark.parametrize("scheme", ["daos", "az", "gs", "direct"])
 def test_the_put_gets_the_memory_of_the_caller(monkeypatch, storage_cls, scheme):
     """Zero copy: what ``put_bytes`` receives is the ``BytesIO``'s own memory."""
     source = io.BytesIO(bytes(2 * MIB))
@@ -87,3 +88,21 @@ def test_a_large_s3_object_is_still_a_multipart_upload(monkeypatch, storage_cls)
         _storage(storage_cls, "s3://bucket").put_data(
             "s3://bucket/big.npz", io.BytesIO(bytes(2 * MIB))
         )
+
+
+def test_a_full_daos_uri_is_used_as_written():
+    store = _storage(s3dlio_storage.S3dlioStorage, "daos://tank/train/run1")
+    full = "daos://tank/train/run1/data//x.npz"
+    assert store._make_uri(full) == full
+    assert store._make_uri("data/x.npz") == "daos://tank/train/run1/data/x.npz"
+
+
+def test_walk_node_lists_a_daos_directory(monkeypatch):
+    base = "daos://tank/train/run1/data/"
+    monkeypatch.setattr(
+        s3dlio, "list", lambda uri, recursive=False: [uri + "a.npz", uri + "sub/b.npz"]
+    )
+    store = _storage(
+        s3_torch_storage.S3PyTorchConnectorStorage, "daos://tank/train/run1"
+    )
+    assert sorted(store.walk_node(base)) == ["a.npz", "sub/b.npz"]

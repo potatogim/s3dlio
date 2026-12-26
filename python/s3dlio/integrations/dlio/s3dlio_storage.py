@@ -86,11 +86,12 @@ class S3dlioStorage(DataStorage):
     - gs://   - Google Cloud Storage
     - file:// - Local filesystem (POSIX)
     - direct:// - Direct I/O filesystem (O_DIRECT)
+    - daos://   - DAOS POSIX containers (build with the backend-daos feature)
 
     Configuration (DLIO YAML):
         storage:
           storage_type: s3dlio
-          storage_root: s3://bucket/prefix  # or az://, gs://, file://
+          storage_root: s3://bucket/prefix  # or az://, gs://, file://, daos://
 
           # Optional: Multiple endpoints for load balancing
           endpoint_uris:
@@ -302,8 +303,8 @@ class S3dlioStorage(DataStorage):
 
         Two different rules apply, on purpose (issue #198):
 
-        * A FULL URI (``s3://``, ``az://``, ``gs://``, ``file://``, ``direct://``) is
-          used exactly as written: of ``s3://b//k`` only the ``/`` after the bucket
+        * A FULL URI (``s3://``, ``az://``, ``gs://``, ``file://``, ``direct://``,
+          ``daos://``) is used exactly as written: of ``s3://b//k`` only the ``/`` after the bucket
           is a separator, so the object is ``/k``.
         * A NAMESPACE-RELATIVE name is a filesystem-style name, as in 0.9.124: the
           namespace loses every trailing ``/`` and the name loses every leading ``/``,
@@ -313,7 +314,9 @@ class S3dlioStorage(DataStorage):
           It is not established that DLIO supplies object keys rather than such
           names, and re-keying them would make existing datasets disappear.
         """
-        if path.startswith(("s3://", "az://", "gs://", "file://", "direct://")):
+        if path.startswith(
+            ("s3://", "az://", "gs://", "file://", "direct://", "daos://")
+        ):
             return path
         # Combine with prefix
         prefix = self.prefix.rstrip("/")

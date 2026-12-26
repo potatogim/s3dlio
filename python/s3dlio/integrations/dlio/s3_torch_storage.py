@@ -11,6 +11,7 @@ with DLIO's existing infrastructure, it supports ALL s3dlio backends:
   - gs://   - Google Cloud Storage
   - file:// - Local filesystem (POSIX)
   - direct:// - Direct I/O filesystem (O_DIRECT)
+  - daos://   - DAOS POSIX containers (build with the backend-daos feature)
 
 Installation:
     1. pip install s3dlio  (or install from wheel)
@@ -52,6 +53,7 @@ class S3PyTorchConnectorStorage(S3Storage):
     - gs://     Google Cloud Storage
     - file://   Local filesystem (POSIX)
     - direct:// Direct I/O filesystem (O_DIRECT)
+    - daos://   DAOS POSIX containers (build with the backend-daos feature)
 
     Environment Variables by Backend:
 
@@ -161,7 +163,7 @@ class S3PyTorchConnectorStorage(S3Storage):
         """
         List objects under a path. Returns relative filenames.
 
-        Works with all URI schemes: s3://, az://, gs://, file://, direct://
+        Works with all URI schemes: s3://, az://, gs://, file://, direct://, daos://
 
         This matches the original s3_torch_storage.py behavior where
         walk_node returns just the filenames, not full URIs.
@@ -172,7 +174,7 @@ class S3PyTorchConnectorStorage(S3Storage):
             # No scheme provided - treat as a relative path
             # This shouldn't happen in normal DLIO usage but handle gracefully
             raise ValueError(
-                f"URI must include scheme (s3://, az://, gs://, file://, direct://): {id}"
+                f"URI must include scheme (s3://, az://, gs://, file://, direct://, daos://): {id}"
             )
 
         try:

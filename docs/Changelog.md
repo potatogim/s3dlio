@@ -20,6 +20,12 @@ other results.
 - `S3DLIO_DAOS_MAX_IN_FLIGHT` defaults to two calls per core, at most 64: with many more calls than cores DAOS clients
   spend their time waiting for each other.
 
+### Fixed — the DLIO adapters failed on large objects of other schemes than `s3://`
+
+`s3dlio.integrations.dlio` sent every object from the multipart threshold on (32 MiB by default) to `MultipartUploadWriter`,
+which takes `s3://` only, so `file://`, `direct://`, `az://` and `gs://` failed with "URI must start with s3://". Those
+schemes now use `put_bytes`, whatever the size. New test: `python/tests/test_dlio_storage_non_s3_schemes.py`.
+
 ### Fixed — `s3-cli list` could hang when the store logged a message
 
 `list` held the lock of standard output for the whole listing. Log messages go to standard output as well, so

@@ -26,6 +26,13 @@ other results.
 another thread that logged one waited for the listing, and the listing waited for that thread. The lock is
 now taken for each line.
 
+### Added — `build_pyo3.sh` can build wheels for older Linux systems
+
+`MANYLINUX=2_28` links the wheel for glibc 2.28 (RHEL 8 and newer) with zig, whatever the build machine has, and
+`PYTHON_VERSIONS="3.11 3.12"` chooses the Pythons. Without them the script builds what it built before. Such a wheel is
+linked with the system's `libgcc_s.so.1`, and the script refuses one that is not: with the unwinder that zig puts in
+instead, Python before 3.13.8 crashed when it exited while daemon threads were inside s3dlio calls.
+
 ## Version 0.10.4 — 2026-12-18 — Bug fixes and safeguards: `AWS_S3_ADDRESSING_STYLE` applies to every S3 request (#315); a recursive delete needs `--force` or a `*` (#227, behavior change); Python `create_direct_filesystem_writer` uses O_DIRECT (#311)
 
 ### Fixed — `AWS_S3_ADDRESSING_STYLE` now applies to every S3 request (#315)

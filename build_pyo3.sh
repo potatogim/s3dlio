@@ -3,8 +3,8 @@
 #
 # Fails loudly (issue #188): any error stops the script with a non-zero exit
 # status. It never reports success unless maturin ran and left a fresh
-# cp312 and cp313 wheel behind; wheels already in target/wheels/ from an
-# earlier build are never listed as results.
+# wheel behind for every requested Python (cp312 and cp313 by default); wheels
+# already in target/wheels/ from an earlier build are never listed as results.
 set -euo pipefail
 
 # ── Platform detection ─────────────────────────────────────────────────────
@@ -30,6 +30,11 @@ echo "Building for ${OS}/${ARCH}"
 # Requirements:
 #   numa  → sudo apt-get install libhwloc-dev  (or brew install hwloc)
 #   hdf5  → sudo apt-get install libhdf5-dev   (or brew install hdf5)
+#
+# Wheels for older Linux systems: a wheel only installs where glibc is at least as
+# new as on the build machine. MANYLINUX links against an older glibc instead, with
+# zig as the linker (pip install maturin[zig]) and gcc's libgcc_s, and checks the result:
+#   MANYLINUX=2_28 PYTHON_VERSIONS="3.11 3.12" ./build_pyo3.sh    # RHEL 8 and newer
 FEATURES="extension-module"
 
 PROFILE_ARG="default"
@@ -52,6 +57,8 @@ while [[ $# -gt 0 ]]; do
       echo ""
       echo "Optional env vars:"
       echo "  EXTRA_FEATURES=\"numa,hdf5\""
+      echo "  PYTHON_VERSIONS=\"3.12 3.13\"   Pythons to build for (this is the default)"
+      echo "  MANYLINUX=2_28                oldest glibc to support (Linux, needs zig and gcc)"
       exit 0
       ;;
     -p|--profile)
@@ -85,6 +92,8 @@ if [[ "$PROFILE_ARG" == "--help" || "$PROFILE_ARG" == "-h" ]]; then
     echo ""
     echo "Optional env vars:"
     echo "  EXTRA_FEATURES=\"numa,hdf5\""
+    echo "  PYTHON_VERSIONS=\"3.12 3.13\"   Pythons to build for (this is the default)"
+    echo "  MANYLINUX=2_28                oldest glibc to support (Linux, needs zig and gcc)"
     exit 0
 fi
 
@@ -116,6 +125,40 @@ if [ -n "${EXTRA_FEATURES:-}" ]; then
     echo "Extra Rust features enabled: $EXTRA_FEATURES"
 fi
 
+# ── Python versions and glibc baseline ─────────────────────────────────────
+read -r -a PY_VERSIONS <<< "${PYTHON_VERSIONS:-3.12 3.13}"
+if [ "${#PY_VERSIONS[@]}" -eq 0 ]; then
+  echo "ERROR: PYTHON_VERSIONS is blank; unset it for the default, or list versions such as \"3.11 3.12\"" >&2
+  exit 1
+fi
+for V in "${PY_VERSIONS[@]}"; do
+  if [[ ! "$V" =~ ^3\.[0-9]+$ ]]; then
+    echo "ERROR: PYTHON_VERSIONS must list versions such as \"3.11 3.12\", got '$V'" >&2
+    exit 1
+  fi
+done
+
+COMPAT_ARGS=()
+RUSTC_ARGS=()
+if [ -n "${MANYLINUX:-}" ]; then
+  if [ "$OS" != "Linux" ] || [[ ! "$MANYLINUX" =~ ^2_[0-9]+$ ]]; then
+    echo "ERROR: MANYLINUX takes a glibc version such as 2_28 and works on Linux only, got '$MANYLINUX' on $OS" >&2
+    exit 1
+  fi
+  COMPAT_ARGS=(--compatibility "manylinux_${MANYLINUX}" --zig)
+  # Left alone, zig puts an unwinder of its own into the extension instead of linking libgcc_s. CPython
+  # before 3.13.8 ends daemon threads at exit with pthread_exit, which unwinds with the system's libgcc_s
+  # through our frames, and the two do not mix: the process dies with SIGSEGV. Naming the library by its
+  # path links it and keeps zig's unwinder out; the check after the build makes sure of it.
+  LIBGCC_S=$(cc -print-file-name=libgcc_s.so.1 2>/dev/null || true)
+  if [[ "$LIBGCC_S" != /* ]]; then
+    echo "ERROR: MANYLINUX needs the system's libgcc_s.so.1, and 'cc -print-file-name' does not find it (install gcc)" >&2
+    exit 1
+  fi
+  RUSTC_ARGS=(-- -C "link-arg=$LIBGCC_S")
+  echo "Oldest supported glibc: ${MANYLINUX/_/.} (linked with zig)"
+fi
+
 # ── Preflight: the tools the build needs must exist ────────────────────────
 if ! command -v maturin >/dev/null 2>&1; then
   echo "ERROR: maturin not found on PATH; no wheels were built." >&2
@@ -124,15 +167,18 @@ if ! command -v maturin >/dev/null 2>&1; then
   exit 1
 fi
 
-for PY in python3.12 python3.13; do
-  if ! command -v "$PY" >/dev/null 2>&1; then
-    echo "ERROR: $PY not found on PATH; no wheels were built." >&2
-    echo "       This script builds wheels for Python 3.12 and 3.13; install both." >&2
+INTERPRETER_ARGS=()
+for V in "${PY_VERSIONS[@]}"; do
+  if ! command -v "python$V" >/dev/null 2>&1; then
+    echo "ERROR: python$V not found on PATH; no wheels were built." >&2
+    echo "       This run builds wheels for Python ${PY_VERSIONS[*]}; install them all," >&2
+    echo "       or choose others with PYTHON_VERSIONS." >&2
     exit 1
   fi
+  INTERPRETER_ARGS+=(-i "python$V")
 done
 
-# ── Build for Python 3.12 and 3.13 on the native architecture ──────────────
+# ── Build for the requested Pythons on the native architecture ─────────────
 # maturin writes wheels under cargo's target directory, wherever it is configured
 # (CARGO_TARGET_DIR, .cargo/config.toml build.target-dir). Ask cargo; fall back to
 # CARGO_TARGET_DIR, then ./target, if cargo metadata is unavailable or unparsable.
@@ -158,28 +204,39 @@ mkdir -p "$WHEEL_DIR"
 STAMP=$(mktemp "$WHEEL_DIR/.stamp.XXXXXX")
 trap 'rm -f "$STAMP"' EXIT
 
+# ${ARRAY[@]+...}: an empty array is an "unbound variable" for `set -u` in the bash 3.2 of macOS.
 if ! maturin build --release --features "$FEATURES" \
-  -i python3.12 \
-  -i python3.13; then
+  ${COMPAT_ARGS[@]+"${COMPAT_ARGS[@]}"} \
+  "${INTERPRETER_ARGS[@]}" \
+  ${RUSTC_ARGS[@]+"${RUSTC_ARGS[@]}"}; then
   echo "ERROR: maturin build failed; no wheels were built." >&2
   exit 1
 fi
 
 # ── Verify this run produced the expected wheels before claiming success ───
 NEW_WHEELS=()
-for TAG in cp312 cp313; do
+for V in "${PY_VERSIONS[@]}"; do
+  TAG="cp${V/./}"
   FOUND=$(find "$WHEEL_DIR" -maxdepth 1 -name "*-${TAG}-*.whl" -newer "$STAMP" | sort)
   if [ -z "$FOUND" ]; then
     echo "ERROR: maturin exited 0 but produced no new ${TAG} wheel in ${WHEEL_DIR}/." >&2
     exit 1
   fi
   while IFS= read -r WHEEL; do
+    if [ -n "${MANYLINUX:-}" ] && ! "python$V" -c '
+import sys, zipfile
+wheel = zipfile.ZipFile(sys.argv[1])
+modules = [wheel.read(n) for n in wheel.namelist() if n.endswith(".so")]
+sys.exit(not modules or not all(b"libgcc_s.so.1" in m for m in modules))' "$WHEEL"; then
+      echo "ERROR: ${WHEEL} is not linked with libgcc_s.so.1: Python before 3.13.8 can crash at exit with it. Do not use it." >&2
+      exit 1
+    fi
     NEW_WHEELS+=("$WHEEL")
   done <<< "$FOUND"
 done
 
 echo ""
-echo "✅ Wheels built for Python 3.12 and 3.13 (${OS}/${ARCH})"
+echo "✅ Wheels built for Python ${PY_VERSIONS[*]} (${OS}/${ARCH})"
 echo "📦 Wheels location: ${WHEEL_DIR}/"
 echo ""
 ls -lh "${NEW_WHEELS[@]}"

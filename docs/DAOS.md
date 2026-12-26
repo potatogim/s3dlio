@@ -24,7 +24,13 @@ The backend is off by default and is not in the PyPI wheels:
 ```bash
 cargo build --release --features backend-daos
 EXTRA_FEATURES="backend-daos" ./build_pyo3.sh        # Python wheel
+
+# Python wheel for DAOS clients on RHEL 8 and newer (glibc 2.28), needs gcc, and zig: pip install "maturin[zig]"
+MANYLINUX=2_28 PYTHON_VERSIONS="3.11 3.12" EXTRA_FEATURES="backend-daos" ./build_pyo3.sh
 ```
+
+A wheel needs a glibc at least as new as the one it was built for. DAOS 2.6 supports RHEL 8, so build with
+`MANYLINUX=2_28` for its clients. RHEL 8 has Python 3.11 and 3.12 as `python3.11` and `python3.12`.
 
 - **To build:** nothing. The [`daos`](https://crates.io/crates/daos) crate loads `libdfs.so` at run time.
   A `.env` file cannot choose the library: `RUST_DAOS_LIBDFS` counts only in the real environment, and so do some

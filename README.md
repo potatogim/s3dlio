@@ -224,6 +224,11 @@ Python wheel build profiles via `build_pyo3.sh`:
 Optional extra Rust features for wheel builds can still be passed with `EXTRA_FEATURES`.
 Example: `EXTRA_FEATURES="numa,hdf5" ./build_pyo3.sh full`.
 
+A wheel you build needs a glibc at least as new as the one on the build machine. For older systems, name the oldest
+glibc to support with `MANYLINUX` (needs gcc, and zig: `pip install "maturin[zig]"`), and choose the Pythons with
+`PYTHON_VERSIONS` (default `3.12 3.13`). Example for RHEL 8 and newer:
+`MANYLINUX=2_28 PYTHON_VERSIONS="3.11 3.12" ./build_pyo3.sh`.
+
 **Note:** NUMA support (`--features numa`) improves multi-socket performance but requires the `hwloc2` C library. HDF5 support (`--features hdf5`) enables HDF5 data format generation but requires `libhdf5`. Both are optional and s3dlio is fully functional without them.
 
 **Platform support:** s3dlio builds natively on Linux (x86\_64, aarch64), macOS (x86\_64 and Apple Silicon arm64), and WSL. Making `numa` and `hdf5` optional was the key change for broad platform support — all remaining dependencies are pure Rust or use platform-independent system libraries (OpenSSL). To cross-compile Python wheels for Linux ARM64 from an x86\_64 host, see `build_pyo3.sh` for instructions using the `--zig` linker. For macOS universal2 (fat binary covering both architectures), see the commented section in `build_pyo3.sh`.

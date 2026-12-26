@@ -48,6 +48,8 @@ use crate::s3_utils::{
 use crate::{generic_download_objects, generic_upload_files};
 
 // Phase 2 streaming functionality imports
+#[cfg(feature = "backend-daos")]
+use crate::daos_store::DaosObjectStore;
 use crate::file_store::FileSystemObjectStore;
 use crate::file_store_direct::ConfigurableFileSystemObjectStore;
 #[cfg(feature = "backend-azure")]
@@ -4049,6 +4051,67 @@ pub fn create_azure_writer(
     ))
 }
 
+/// Create a streaming writer for a file of a DAOS container (`daos://pool/container/path`)
+#[pyfunction]
+#[cfg(feature = "backend-daos")]
+#[pyo3(signature = (uri, options = None))]
+pub fn create_daos_writer(
+    py: Python<'_>,
+    uri: String,
+    options: Option<&PyWriterOptions>,
+) -> PyResult<PyObjectWriter> {
+    let opts = options.map(|o| o.inner.clone()).unwrap_or_default();
+
+    py.detach(|| {
+        submit_io(async move {
+            let store = DaosObjectStore::new();
+            let writer = store
+                .create_writer(&uri, opts)
+                .await
+                .map_err(|e| e.context("Failed to create DAOS writer"))?;
+
+            Ok(PyObjectWriter::new(writer))
+        })
+    })
+}
+
+/// Create a streaming writer for a file of a DAOS container (`daos://pool/container/path`)
+#[pyfunction]
+#[cfg(not(feature = "backend-daos"))]
+#[pyo3(signature = (uri, options = None))]
+// Accepted and ignored: this build has no DAOS backend; the names must match the real build's Python keywords.
+#[allow(unused_variables)]
+pub fn create_daos_writer(
+    uri: String,
+    options: Option<&PyWriterOptions>,
+) -> PyResult<PyObjectWriter> {
+    Err(no_daos_backend())
+}
+
+/// Initialise DAOS now instead of in the first `daos://` operation.
+///
+/// Call it before the program starts threads: `daos_init` of the DAOS library changes environment
+/// variables, which is unsafe while another thread reads them. Later calls return at once.
+#[pyfunction]
+#[cfg(feature = "backend-daos")]
+pub fn daos_init(py: Python<'_>) -> PyResult<()> {
+    py.detach(crate::daos_store::daos_init).map_err(py_err)
+}
+
+/// Initialise DAOS now instead of in the first `daos://` operation.
+#[pyfunction]
+#[cfg(not(feature = "backend-daos"))]
+pub fn daos_init() -> PyResult<()> {
+    Err(no_daos_backend())
+}
+
+#[cfg(not(feature = "backend-daos"))]
+fn no_daos_backend() -> PyErr {
+    PyRuntimeError::new_err(
+        "DAOS backend is not enabled in this build. Rebuild with feature 'backend-daos'.",
+    )
+}
+
 /// Create a streaming writer for filesystem
 #[pyfunction]
 #[pyo3(signature = (uri, options = None))]
@@ -4815,6 +4878,8 @@ pub fn register_core_functions(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBytesView>()?; // Zero-copy buffer wrapper
     m.add_function(wrap_pyfunction!(create_s3_writer, m)?)?;
     m.add_function(wrap_pyfunction!(create_azure_writer, m)?)?;
+    m.add_function(wrap_pyfunction!(create_daos_writer, m)?)?;
+    m.add_function(wrap_pyfunction!(daos_init, m)?)?;
     m.add_function(wrap_pyfunction!(create_filesystem_writer, m)?)?;
     m.add_function(wrap_pyfunction!(create_direct_filesystem_writer, m)?)?;
 

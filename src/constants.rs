@@ -1131,6 +1131,13 @@ pub static BASE_BLOCK: Lazy<Vec<u8>> = Lazy::new(|| {
 /// can never hang process exit.
 pub const ASYNC_EXIT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long a Python process waits at exit for its DAOS containers to close (2 s).
+///
+/// Closing takes milliseconds. Without it DAOS drops the handles by itself some seconds after the
+/// process has ended, so giving up costs little, and an exit must not hang on servers that are gone.
+#[cfg(feature = "backend-daos")]
+pub const DAOS_EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// How long the buffer-export releaser thread waits after being woken before it takes the
 /// GIL (25 ms). A `put_bytes` caller, or the `put_bytes_async` delivery path, normally drains
 /// the released exports itself within microseconds; the grace period lets them, so the

@@ -713,12 +713,37 @@ fn drain_async_deliveries_at_exit(py: Python<'_>) {
     }
 }
 
-/// Register the exit drain with Python's `atexit` (runs before finalization).
+/// Close the DAOS containers and disconnect from their pools (nothing without `daos://`).
+///
+/// Python calls this when the interpreter is gone, just before the process exits. Not earlier, in
+/// `atexit`: daemon threads run on until then, and `atexit` functions of the program may still use
+/// `daos://`. Now no Python code can start another call, and the ones that run are waited for, so
+/// no thread is inside libdaos when the process tears its libraries down.
+#[cfg(feature = "backend-daos")]
+extern "C" fn close_daos_after_finalization() {
+    let timeout = crate::constants::DAOS_EXIT_TIMEOUT;
+    if let Err(e) = crate::daos_store::DaosObjectStore::new().shutdown(timeout) {
+        tracing::warn!(
+            "s3dlio: at interpreter exit: {:#}",
+            crate::sanitized_error(&e)
+        );
+    }
+}
+
+/// Register the exit drain with Python's `atexit` (runs before finalization), and the end of DAOS
+/// after finalization.
 pub(crate) fn register_exit_drain(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let callback = wrap_pyfunction!(drain_async_deliveries_at_exit, m)?;
     m.py()
         .import("atexit")?
         .call_method1("register", (callback,))?;
+    // SAFETY: the interpreter is attached (`m`), and the function does not use Python.
+    #[cfg(feature = "backend-daos")]
+    if unsafe { pyo3::ffi::Py_AtExit(Some(close_daos_after_finalization)) } != 0 {
+        tracing::warn!(
+            "s3dlio: DAOS containers will not be closed at exit: no free Py_AtExit slot"
+        );
+    }
     Ok(())
 }
 

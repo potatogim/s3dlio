@@ -630,6 +630,7 @@ def _writer_cases(tmp_path):
     return [
         ("create_s3_writer", "file:///not-an-s3-uri"),
         ("create_azure_writer", "file:///not-an-azure-uri"),
+        ("create_daos_writer", "file:///not-a-daos-uri"),
         ("create_filesystem_writer", file_uri(tmp_path, "writer.bin")),
         ("create_direct_filesystem_writer", file_uri(tmp_path, "direct.bin")),
     ]
@@ -640,6 +641,7 @@ def _writer_cases(tmp_path):
     [
         "create_s3_writer",
         "create_azure_writer",
+        "create_daos_writer",
         "create_filesystem_writer",
         "create_direct_filesystem_writer",
     ],

@@ -1158,6 +1158,7 @@ writer = s3dlio.create_s3_writer("s3://bucket/file.bin.zst", options)
 writer = s3dlio.create_azure_writer("az://acct/ctr/file.bin.zst", options)
 writer = s3dlio.create_filesystem_writer("file:///path/file.bin", options)
 writer = s3dlio.create_direct_filesystem_writer("direct:///path/file.bin", options)
+writer = s3dlio.create_daos_writer("daos://pool/container/file.bin")  # builds with backend-daos, no compression
 
 # Write in chunks, then finalize
 writer.write(chunk1)
@@ -2334,6 +2335,8 @@ method returning `Coroutine[None]` resolves to `None`, not `()` (#271):
 | `create_azure_writer(uri, opts)` | Azure streaming writer |
 | `create_filesystem_writer(uri, opts)` | Local filesystem writer |
 | `create_direct_filesystem_writer(uri, opts)` | Direct I/O writer |
+| `create_daos_writer(uri, opts)` | DAOS writer, see [DAOS](DAOS.md). `RuntimeError` in a build without `backend-daos` (the PyPI wheels) |
+| `daos_init()` | Initialise DAOS before the program starts threads, see [DAOS](DAOS.md#initialisation-threads-and-fork) |
 
 `write_chunk` and `write_owned_bytes` borrow the buffer for the duration of the call; `MultipartUploadWriter.write`
 borrows a large buffer until `close()` / `abort()` returns. See "Buffer ownership of the write calls" and

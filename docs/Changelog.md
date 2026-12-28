@@ -16,7 +16,8 @@ other results.
 - Python has `create_daos_writer(uri, options=None)` and `daos_init()`; both raise `RuntimeError` in a build without the
   feature. After the interpreter has ended, s3dlio waits for running calls and unmounts the containers, for
   at most 2 seconds. So a container can be destroyed right after the process has ended, and daemon threads that are still
-  inside `daos://` calls do not crash the exit, unless the DAOS server does not answer (see DAOS.md).
+  inside `daos://` calls do not crash the exit. When a DAOS server does not answer, a call can outlast the 2 seconds; the
+  `daos` crate, 0.2.1 or newer, then waits up to 5 seconds more (see DAOS.md).
 - `S3DLIO_DAOS_MAX_IN_FLIGHT` defaults to two calls per core, at most 64: with many more calls than cores DAOS clients
   spend their time waiting for each other.
 

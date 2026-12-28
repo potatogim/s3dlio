@@ -56,15 +56,24 @@ connection. Two things follow:
 `DaosObjectStore::new().shutdown(timeout)` waits for the calls that run, unmounts all containers and disconnects. It is
 for the end of a program: later `daos://` operations fail. A Rust program should call it before `main` returns when
 other threads may still use `daos://`, because a thread that is inside libdaos while the process exits can crash it.
-`s3-cli` does it before it exits. Python does it when the interpreter has ended, after the `atexit` functions, for at
-most 2 seconds. If a process ends without it (`os._exit`, a signal, or a server that does not answer), DAOS closes its
-handles a few seconds later, and until then `daos container destroy` fails with `DER_BUSY`.
+`s3-cli` does it before it exits, for at most 5 seconds. Python does it when the interpreter has ended, after the
+`atexit` functions, for at most 2 seconds. When calls still run after that, the `daos` crate waits for them, at most 5
+seconds more. So a process takes a few seconds longer to end when a server does not answer. If a process ends without
+`shutdown` (`os._exit`, a signal, or a server that does not answer), DAOS closes its handles a few seconds later, and
+until then `daos container destroy` fails with `DER_BUSY`.
 
-**When a server does not answer, the exit itself can crash.** A call that waits for the server cannot be interrupted, so
-after the 2 seconds a daemon thread can still be inside libdaos. With the only server of a 2.6.4 system paused while such
-threads were reading, 6 of 72 Python processes ended with SIGSEGV instead of their exit status. With a server that
-answers no run crashed: 60 runs each with Python 3.11 and 3.12 on 2.6.4, and with 3.11, 3.12 and 3.13 on 2.8.1. A
-program whose exit status matters should stop and join its threads before it ends.
+**Let worker processes end by themselves; do not kill them.** The servers go on for up to two minutes to deliver the
+replies to a process that ended inside a call. A new process of the same node that gets the same port takes them for its
+own: it can miss objects that exist, get errors such as `DER_CANCELED`, or crash. Nothing can wait in a process that is
+killed (`SIGKILL`, `SIGTERM` without a handler) or calls `os._exit`.
+
+**When a server does not answer, a call can outlast that wait**, because it cannot be interrupted: a daemon thread is
+then still inside libdaos when the process ends. With version 0.2.0 of the `daos` crate this could crash the exit. With
+the only server of a 2.6.4 system paused while such threads were reading, 4 of 132 Python processes ended with SIGSEGV
+instead of their exit status. With 0.2.1, the oldest version that s3dlio now accepts, none of 132 did, and each took
+about 7 seconds to end. With a server that answers no run crashed: 60 runs each with Python 3.11 and 3.12 on 2.6.4, and
+120 each with 3.11, 3.12 and 3.13 on 2.8.1. A program whose exit status matters should still stop and join its threads
+before it ends.
 
 ## Behaviour
 

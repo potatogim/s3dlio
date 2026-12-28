@@ -105,7 +105,7 @@ hdf5-metno-sys = { version = "^0.11", optional = true }
 
 # DAOS (libdfs) client for daos:// URIs. Loads libdfs.so at run time (dlopen), so building needs
 # no DAOS installation. Pure Rust, no C build step.
-daos = { version = "0.2", optional = true }
+daos = { version = "0.2.1", optional = true }
 
 # -------- Python bindings ----------
 # pyo3 must be >= 0.29.3 (issue #298): 0.29.0-0.29.2 carry the PyEval_RestoreThread guard

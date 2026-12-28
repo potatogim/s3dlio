@@ -1601,9 +1601,9 @@ dependencies = [
 
 [[package]]
 name = "daos"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b05489d3b46eb5698f148f0897c75a188c5da2447f29258c30bc5df289eecf27"
+checksum = "6cfb139b6c799c71299182399d9623d67c36018b6cf1a8a53bd1ca892ada012d"
 dependencies = [
  "libc",
  "libloading",

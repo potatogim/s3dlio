@@ -1135,6 +1135,8 @@ pub const ASYNC_EXIT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::f
 ///
 /// Closing takes milliseconds. Without it DAOS drops the handles by itself some seconds after the
 /// process has ended, so giving up costs little, and an exit must not hang on servers that are gone.
+/// For calls that still run then, the `daos` crate waits up to 5 s more: a process that ends inside
+/// one can crash, and the next process of its node can take the late reply for its own.
 #[cfg(feature = "backend-daos")]
 pub const DAOS_EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 

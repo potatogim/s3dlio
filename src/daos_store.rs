@@ -82,6 +82,11 @@ const LIST_JOBS: usize = 16;
 /// round lost is one that another writer has won, so only a broken server gets this far.
 const CREATE_ATTEMPTS: usize = 100;
 
+/// How often a removal that answers "no such entry" is tried while the name is still there. A round
+/// is lost when another client removes the name and one makes it again in between, so only a name
+/// that DAOS does not remove gets this far.
+const REMOVE_ATTEMPTS: usize = 20;
+
 // ============================================================================
 // Settings
 // ============================================================================
@@ -695,11 +700,55 @@ fn is_absent(e: &daos::Error) -> bool {
 }
 
 /// Success for a removal whose object was not there.
-fn absent_is_done(result: daos::Result<()>) -> Result<(), Failure> {
+fn absent_is_done(result: Result<(), Failure>) -> Result<(), Failure> {
     match result {
-        Err(e) if !is_absent(&e) => Err(e.into()),
-        _ => Ok(()),
+        Err(Failure::Call(e)) if is_absent(&e) => Ok(()),
+        result => result,
     }
+}
+
+/// Remove `path` with `remove`. A name that does not exist is success.
+///
+/// "No such entry" does not prove that: DAOS 2.6.4 and 2.8.1 also give this answer, on a mount
+/// without DTX, for a file that another program had renamed over an existing one on a mount with
+/// DTX. The name stays and the content is lost (`docs/DAOS.md`). So the name is looked up again.
+///
+/// Another client can also have been faster, or have made the name again: then the next round
+/// succeeds. In a directory (when `remove` takes one with everything below it) clients that delete
+/// at the same time are faster again and again, so its entries are removed one by one. That also
+/// finds the one that DAOS does not remove.
+fn remove_if_present(
+    dfs: &Dfs,
+    path: &str,
+    remove: fn(&Dfs, &str) -> daos::Result<()>,
+    recursive: bool,
+) -> Result<(), Failure> {
+    for _ in 0..REMOVE_ATTEMPTS {
+        match remove(dfs, path) {
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+            result => return Ok(result?),
+        }
+        match dfs.try_metadata(path)? {
+            None => return Ok(()),
+            Some(m) if recursive && m.is_dir() => absent_is_done(remove_entries(dfs, path))?,
+            Some(_) => {}
+        }
+    }
+    Err(Failure::other(format!(
+        "DAOS answers \"no such entry\" for {path}, but the name is still there. This happens to a \
+         file that was renamed over another one on a mount with DTX, and its content may be lost. \
+         Delete it again with DFS_USE_DTX=1 in the environment (docs/DAOS.md)"
+    )))
+}
+
+/// Remove everything in the directory `dir`, and not `dir` itself.
+fn remove_entries(dfs: &Dfs, dir: &str) -> Result<(), Failure> {
+    for entry in dfs.read_dir(dir)? {
+        let entry = entry?;
+        let path = join(dir, utf8_name(entry.file_name(), dir)?);
+        absent_is_done(remove_if_present(dfs, &path, Dfs::remove_all, true))?;
+    }
+    Ok(())
 }
 
 fn open_for_read(dfs: &Dfs, path: &str) -> Result<File, Failure> {
@@ -745,7 +794,7 @@ fn create_object(dfs: &Dfs, path: &str) -> Result<File, Failure> {
         // `remove_file` would also remove a symbolic link, which is not an object of this store.
         match dfs.try_metadata(path)? {
             Some(m) if !m.is_file() => return Err(not_a_file()),
-            Some(_) => absent_is_done(dfs.remove_file(path))?,
+            Some(_) => absent_is_done(dfs.remove_file(path).map_err(Failure::from))?,
             None => {}
         }
     }
@@ -962,7 +1011,7 @@ impl DaosObjectStore {
     async fn remove_one(state: &Arc<State>, target: &Arc<Target>) -> Result<()> {
         state
             .run(Action::Delete, target, |dfs, path| {
-                absent_is_done(dfs.remove_file(path))
+                absent_is_done(remove_if_present(dfs, path, Dfs::remove_file, false))
             })
             .await
     }
@@ -1267,15 +1316,11 @@ impl ObjectStore for DaosObjectStore {
         let target = Target::parse(uri_prefix)?;
         self.state()?
             .run(Action::Delete, &target, |dfs, path| {
-                if path != "/" {
-                    return absent_is_done(dfs.remove_dir_all(path));
+                if path == "/" {
+                    remove_entries(dfs, path)
+                } else {
+                    absent_is_done(remove_if_present(dfs, path, Dfs::remove_dir_all, true))
                 }
-                for entry in dfs.read_dir("/")? {
-                    let entry = entry?;
-                    let name = utf8_name(entry.file_name(), "the container root")?;
-                    absent_is_done(dfs.remove_all(&join("/", name)))?;
-                }
-                Ok(())
             })
             .await
     }
@@ -1321,15 +1366,12 @@ impl ObjectStore for DaosObjectStore {
                 if path == "/" {
                     return Err(Failure::other("the container root cannot be removed"));
                 }
-                let removed = if recursive {
-                    dfs.remove_dir_all(path)
+                let remove = if recursive {
+                    Dfs::remove_dir_all
                 } else {
-                    dfs.remove_dir(path)
+                    Dfs::remove_dir
                 };
-                match removed {
-                    Err(e) if !e.is_not_found() => Err(e.into()),
-                    _ => Ok(()),
-                }
+                remove_if_present(dfs, path, remove, recursive)
             })
             .await
     }

@@ -84,7 +84,7 @@ before it ends.
 | `put`, writers | Create the parent directories and write from the memory they are given. An existing object is deleted and made anew. **Not atomic**, see below. |
 | `head`, `stat` | Size and modification time. The ETag is `daos-<size>-<mtime>`: it changes when the file is rewritten, but it is not a content hash. |
 | `list` | As on `file://`: the prefix names a directory; recursive lists files only, otherwise subdirectories are listed with a trailing `/`. No order. Symbolic links are left out. |
-| `delete` | An object that does not exist is success. A directory is an error. |
+| `delete` | An object that does not exist is success. A directory is an error, and so is a name that DAOS does not remove, see below. |
 | `delete_prefix`, `mkdir`, `rmdir` | Work on real directories. A recursive delete in Python or `s3-cli` removes the objects and leaves the empty directories, as on `file://`. |
 | `copy`, `rename` | Read and write the data through the client. A rename is a copy and a delete. |
 | `create_container`, `delete_container` | `Unsupported`. |
@@ -111,6 +111,17 @@ finished. More in detail:
   deletes them; it needs the container to itself.
 - Something that is not a regular file is never replaced: a `put` on a directory or a symbolic link is an error.
 - Overwriting costs four more calls to DAOS than a new object, whatever the size.
+
+**Files that another program has renamed over existing ones can resist a delete.** This concerns containers in the default
+(relaxed) mode, which s3dlio mounts without distributed transactions (DTX). When another program has replaced a file by
+renaming a new one over it on a mount with DTX (for example with `DFS_USE_DTX=1`), DAOS 2.6.4 and 2.8.1 answer a removal
+without DTX with "no such entry": the content is lost, but the name stays.
+
+- `delete`, `delete_prefix`, `rmdir` and the delete at the end of a `rename` report this as an error. Run the delete again
+  with `DFS_USE_DTX=1` in the environment that starts the process: it then removes the name.
+- A `put` to such a name works, and the new object reads back right. But the name still cannot be deleted without DTX, and the
+  data of the replaced file has no name any more and keeps its space, see `daos fs check` above.
+- s3dlio does not make such files: its `rename` is a copy and a delete.
 
 **Errors** carry the URI, the DAOS call that failed and its error code. A missing file is "not found". A
 missing pool or container is not: it is reported as an error, so that `delete` never takes a misspelt

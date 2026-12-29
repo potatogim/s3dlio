@@ -18,6 +18,10 @@ other results.
   at most 2 seconds. So a container can be destroyed right after the process has ended, and daemon threads that are still
   inside `daos://` calls do not crash the exit. When a DAOS server does not answer, a call can outlast the 2 seconds; the
   `daos` crate, 0.2.1 or newer, then waits up to 5 seconds more (see DAOS.md).
+- A delete that DAOS answers with "no such entry" although the name is still there is an error, not success. DAOS 2.6.4 and
+  2.8.1 do this on a mount without distributed transactions (DTX) to a file that another program has renamed over an
+  existing one with DTX. The error says how to delete it (see DAOS.md). For the same reason `delete_prefix` and a recursive
+  `rmdir` that lose an entry to another client go on with the rest, and do not return before the directory is gone.
 - `S3DLIO_DAOS_MAX_IN_FLIGHT` defaults to two calls per core, at most 64: with many more calls than cores DAOS clients
   spend their time waiting for each other.
 

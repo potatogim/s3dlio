@@ -810,6 +810,83 @@ async fn delete_removes_one_object_and_a_missing_one_is_success() {
     f.assert_idle().await;
 }
 
+/// Without DTX, DAOS 2.6.4 and 2.8.1 answer `ENOENT` to the removal of a file that another program
+/// had renamed over an existing one with DTX, and the name stays. That is a failed delete, not an
+/// object that was already gone.
+#[tokio::test]
+async fn a_delete_that_leaves_the_name_is_an_error() {
+    let f = Fixture::new();
+    for n in ["/d/a", "/d/b", "/top"] {
+        f.seed(n, b"1");
+    }
+    f.mem.fail_nth("dfs_remove", 0, libc::ENOENT, u32::MAX);
+    let a = uri("d/a");
+    let results = [
+        ("delete", f.store.delete(&a).await),
+        (
+            "delete_batch",
+            f.store.delete_batch(&[uri("gone"), a.clone()]).await,
+        ),
+        ("delete_prefix", f.store.delete_prefix(&uri("d")).await),
+        (
+            "delete_prefix of the root",
+            f.store.delete_prefix("daos://pool/cont").await,
+        ),
+        ("rmdir", f.store.rmdir(&uri("d"), false).await),
+        ("recursive rmdir", f.store.rmdir(&uri("d"), true).await),
+        ("rename", f.store.rename(&a, &uri("copy")).await),
+        (
+            "delete_exact_object",
+            crate::delete_contract::delete_exact_object(&f.store, &a).await,
+        ),
+    ];
+    for (what, result) in results {
+        let e = result.expect_err(what);
+        assert_eq!(kind(&e), ObjectErrorKind::Other, "{what}: {e:#}");
+        assert!(!crate::delete_contract::is_not_found(&e), "{what}: {e:#}");
+        assert!(format!("{e:#}").contains("DFS_USE_DTX"), "{what}: {e:#}");
+    }
+    f.store.delete(&uri("gone")).await.expect("already gone");
+
+    f.seed("/t/sub/x", b"1");
+    let e = f.store.delete_prefix(&uri("t")).await.unwrap_err();
+    assert!(format!("{e:#}").contains("/t/sub/x"), "which one: {e:#}");
+    f.assert_idle().await;
+}
+
+/// `ENOENT` is also the answer when another client was faster, and it can have made the name
+/// again, or have removed only a part of the directory.
+#[tokio::test]
+async fn a_delete_that_loses_a_race_is_tried_again() {
+    let f = Fixture::new();
+    for n in ["/a", "/d/b", "/e/c"] {
+        f.seed(n, b"1");
+    }
+    let lose = || f.mem.fail_nth("dfs_remove", 0, libc::ENOENT, 3);
+    lose();
+    f.store.delete(&uri("a")).await.expect("delete");
+    assert!(!f.dfs().exists("/a").unwrap());
+    lose();
+    f.store.delete_prefix(&uri("d")).await.expect("prefix");
+    assert!(!f.dfs().exists("/d").unwrap());
+    lose();
+    f.store.rmdir(&uri("e"), true).await.expect("rmdir");
+    assert!(!f.dfs().exists("/e").unwrap());
+
+    // Others that delete the same directory: the directory loses a round, then each of its entries
+    // does. That is more than one name gets.
+    for i in 0..200 {
+        f.seed(&format!("/big/{i}"), b"1");
+    }
+    f.mem.fail_nth("dfs_remove", 0, libc::ENOENT, 2);
+    for _ in 1..200 {
+        f.mem.fail_nth("dfs_remove", 1, libc::ENOENT, 1);
+    }
+    f.store.delete_prefix(&uri("big")).await.expect("big");
+    assert!(!f.dfs().exists("/big").unwrap());
+    f.assert_idle().await;
+}
+
 /// A wrong pool or container name must not look like "object already absent": the delete
 /// contract, `exists` and the checkpoint reader all treat `NotFound` as absence.
 #[tokio::test]

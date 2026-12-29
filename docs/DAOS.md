@@ -13,9 +13,9 @@ file `/a/b.npz`, the same file that dfuse and `daos fs` show.
 
 **Status:** new. The tests in this repository run on an in-memory libdfs. The Python wheel has also passed a
 functional test on two small DAOS systems, 2.6.4 with Python 3.11 and 3.12 (client on Rocky Linux 8.10) and 2.8.1 with
-Python 3.11, 3.12 and 3.13 (Rocky Linux 10.2). An earlier build, with version 0.1.1 of the `daos` crate, was tried on up
-to five servers with replicated and erasure-coded containers, see [below](#replicated-and-erasure-coded-containers), and
-its speed was measured on one small system, see [Performance](#performance).
+Python 3.11, 3.12 and 3.13 (Rocky Linux 10.2). It was also tried with Python 3.12 on up to five servers with replicated
+and erasure-coded containers, see [below](#replicated-and-erasure-coded-containers). The speed was measured with an
+earlier build, with version 0.1.1 of the `daos` crate, on one small system, see [Performance](#performance).
 
 ## Build and requirements
 
@@ -130,7 +130,9 @@ overwrites were right on every one.
 When a server dies:
 
 - **Calls wait, they do not fail.** Within the redundancy of the container, reads and writes that ran while a server was
-  killed all succeeded, but they stood still for 60 to 67 s on 2.6.4 and 120 s on 2.8.1, until DAOS gave up on the server.
+  killed all succeeded, but they stood still for 60 to 120 s, on 2.6.4 and 2.8.1, until DAOS gave up on the server. After
+  that, reading 35 objects in a new process sometimes still took 4 to 7 s on 2.6.4 and 11 to 31 s on 2.8.1, instead of
+  about 1 s.
 - **More failures than `rd_fac`**, before a rebuild, make DAOS refuse the container: every call fails with `DER_RF`, never
   with "not found" (seen on 2.6.4, not tried on 2.8.1).
 - **An explicit class needs its servers for every write.** With fewer servers than the class needs (five for
@@ -155,8 +157,9 @@ healthy. `daos fs copy` returned the same.
 ## Consistency modes
 
 Containers in the default (relaxed) mode and those created with `--mode balanced` can both be used; there is nothing to
-set. The functional test passed on both, on DAOS 2.6.4 and 2.8.1. The measurements below and the tests with failing servers
-used relaxed containers only.
+set. The functional test passed on both, on DAOS 2.6.4 and 2.8.1. With one of five servers dead, a balanced container could
+be read and written on 2.6.4 and read on 2.8.1 (for writes there, see above). The measurements below used relaxed
+containers only.
 
 The first mount of a balanced container in a process makes libdfs log one error, `Can't use non-balanced mount flag on a
 POSIX container created with balanced mode`. s3dlio then mounts it in balanced mode, so the message can be ignored. DAOS

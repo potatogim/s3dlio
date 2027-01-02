@@ -780,7 +780,7 @@ that operation.
 | `S3DLIO_DAOS_AUTO_INIT` | `1` | `0`: a `daos://` operation does not initialise DAOS itself; it is an error until the program has called `daos_init()`. |
 | `S3DLIO_DAOS_MAX_IN_FLIGHT` | 2 per core, at most `64` | How many libdfs operations run at once in the process (1 to 65536). The cores are those the process may use (affinity and cgroup limits count). Many more calls than cores make DAOS much slower, see [DAOS](DAOS.md#performance). |
 | `S3DLIO_DAOS_GET_INTO_CHUNK_MB` | `16` | How much `get_into` reads at a time, in MiB (1 to 1024). Between two pieces other tasks of the thread run and a dropped read stops. |
-| `S3DLIO_DAOS_DIR_CACHE` | (crate default) | Open directories kept per container, to look up paths faster. `0` turns the cache off. |
+| `S3DLIO_DAOS_DIR_CACHE` | (crate default) | Open directories kept per container, to look up paths faster. `0` turns the cache off: use it when other programs move or replace directories that s3dlio reads, see [DAOS](DAOS.md#behaviour). |
 | `S3DLIO_DAOS_WARN` | `1` | `0`: do not print the warnings of the DAOS initialisation to stderr. They are still logged. |
 | `S3DLIO_DAOS_REQUIRE_MRC_OFF` | `0` | `1`: refuse every `daos://` operation unless the memory-registration cache is known to be off. |
 

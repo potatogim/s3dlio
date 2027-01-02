@@ -48,8 +48,10 @@ use anyhow::{Context, Result};
 use async_stream::try_stream;
 use async_trait::async_trait;
 use bytes::Bytes;
+use daos::obj::ClassHints;
 use daos::{
-    ConnectOptions, Dfs, File, FileType, InitReport, Metadata, MrCacheState, OpenOptions, ReadDir,
+    ConnectOptions, Dfs, File, FileType, InitReport, Metadata, MrCacheState, ObjectClass,
+    ObjectType, OpenOptions, ReadDir,
 };
 use futures::stream::{self, StreamExt, TryStreamExt};
 use futures::Stream;
@@ -82,9 +84,9 @@ const LIST_JOBS: usize = 16;
 /// round lost is one that another writer has won, so only a broken server gets this far.
 const CREATE_ATTEMPTS: usize = 100;
 
-/// How often a removal that answers "no such entry" is tried while the name is still there. A round
-/// is lost when another client removes the name and one makes it again in between, so only a name
-/// that DAOS does not remove gets this far.
+/// How often a removal is tried that fails although the name is still there. A round is lost when
+/// another client removes the name and one makes it again in between, so only a name that DAOS does
+/// not remove gets this far.
 const REMOVE_ATTEMPTS: usize = 20;
 
 // ============================================================================
@@ -709,35 +711,48 @@ fn absent_is_done(result: Result<(), Failure>) -> Result<(), Failure> {
 
 /// Remove `path` with `remove`. A name that does not exist is success.
 ///
-/// "No such entry" does not prove that: DAOS 2.6.4 and 2.8.1 also give this answer, on a mount
-/// without DTX, for a file that another program had renamed over an existing one on a mount with
-/// DTX. The name stays and the content is lost (`docs/DAOS.md`). So the name is looked up again.
+/// On a mount without DTX, DAOS 2.6 and 2.8 cannot remove a name for some time after another
+/// program has renamed an entry over an existing one on a mount with DTX. libdfs then answers "no
+/// such entry" and empties the file. The `daos` crate finds out before and refuses with
+/// `Unsupported`, which it returns for nothing else here (`docs/DAOS.md`).
 ///
-/// Another client can also have been faster, or have made the name again: then the next round
-/// succeeds. In a directory (when `remove` takes one with everything below it) clients that delete
-/// at the same time are faster again and again, so its entries are removed one by one. That also
-/// finds the one that DAOS does not remove.
+/// Another client can also have been faster and have made the name again. The answer is then "no
+/// such entry", or "try again" when the crate has met new entries several times. So after each of
+/// these answers the name is looked up, and the next round succeeds unless DAOS cannot remove it. In
+/// a directory (when `remove` takes one with everything below it) clients that delete at the same
+/// time are faster again and again, so its entries are removed one by one. That also finds the one
+/// that DAOS does not remove.
 fn remove_if_present(
     dfs: &Dfs,
     path: &str,
     remove: fn(&Dfs, &str) -> daos::Result<()>,
     recursive: bool,
 ) -> Result<(), Failure> {
+    let mut refused = false;
     for _ in 0..REMOVE_ATTEMPTS {
-        match remove(dfs, path) {
-            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+        let result = remove(dfs, path);
+        refused = matches!(result, Err(daos::Error::Unsupported { .. }));
+        match result {
+            Err(_) if refused => {}
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::EAGAIN)) => {}
             result => return Ok(result?),
         }
-        match dfs.try_metadata(path)? {
+        match dfs.try_file_type(path)? {
             None => return Ok(()),
-            Some(m) if recursive && m.is_dir() => absent_is_done(remove_entries(dfs, path))?,
+            Some(FileType::Dir) if recursive => absent_is_done(remove_entries(dfs, path))?,
             Some(_) => {}
         }
     }
+    if !refused {
+        return Err(Failure::Object(
+            ObjectErrorKind::Throttled,
+            format!("other clients made {path} again {REMOVE_ATTEMPTS} times"),
+        ));
+    }
     Err(Failure::other(format!(
-        "DAOS answers \"no such entry\" for {path}, but the name is still there. This happens to a \
-         file that was renamed over another one on a mount with DTX, and its content may be lost. \
-         Delete it again with DFS_USE_DTX=1 in the environment (docs/DAOS.md)"
+        "DAOS cannot remove {path} on a mount without distributed transactions (DTX). This happens \
+         for some time after a program with DTX has renamed it over an existing entry. Repeat the \
+         call with DFS_USE_DTX=1 in the environment (docs/DAOS.md)"
     )))
 }
 
@@ -777,24 +792,57 @@ fn pinned(e: daos::Error) -> Failure {
     }
 }
 
+/// Fail when DAOS cannot create a file beside the file `path`, because too few servers are left for
+/// the object class that a new file gets there.
+///
+/// DAOS finds that out when it makes the id of the new object, before it sends anything. This makes
+/// an id for the same class and does not use it. The number in it is not checked: 1 is as good as any.
+///
+/// With creation hints (`file:max`) the new file can get another class than the directory reports.
+/// The answer is the same: both are chosen by DAOS, which needs one server more than the container
+/// may lose, with hints and without.
+fn require_creatable(dfs: &Dfs, path: &str) -> Result<(), Failure> {
+    let parent = match path.rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => dir,
+        _ => "/",
+    };
+    let class = dfs.layout(parent)?.file_default_class;
+    dfs.container_handle()?.generate_oid(
+        1,
+        0,
+        ObjectType::ArrayByte,
+        class.unwrap_or(ObjectClass::UNKNOWN),
+        ClassHints::default(),
+    )?;
+    Ok(())
+}
+
 /// Create the object `path` for writing, with its parent directories. An existing file is removed
 /// and a new one made. It is never truncated: when servers are missing, DAOS 2.6.4 can give a
 /// truncated erasure-coded file its old length back, filled with zeros (`docs/DAOS.md`).
 ///
-/// The create comes first. It is the only call a new object costs, and when DAOS cannot create a
-/// file at all (too few servers for the object class) the old object is still there.
+/// The create comes first: a new object costs nothing more. An existing file is removed only when
+/// DAOS can make another one, so that the old object is still there when it cannot.
 fn create_object(dfs: &Dfs, path: &str) -> Result<File, Failure> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true).create_parents(true);
+    let mut creatable = false;
     for _ in 0..CREATE_ATTEMPTS {
         match dfs.open_with(path, &options) {
             Err(e) if e.is_already_exists() => {}
             result => return Ok(result?),
         }
         // `remove_file` would also remove a symbolic link, which is not an object of this store.
-        match dfs.try_metadata(path)? {
-            Some(m) if !m.is_file() => return Err(not_a_file()),
-            Some(_) => absent_is_done(dfs.remove_file(path).map_err(Failure::from))?,
+        // Not `try_metadata`: DAOS has no size for a file that has lost a part of its data.
+        match dfs.try_file_type(path)? {
+            Some(FileType::File) => {
+                if !creatable {
+                    require_creatable(dfs, path)?;
+                    creatable = true;
+                }
+                absent_is_done(remove_if_present(dfs, path, Dfs::remove_file, false))?;
+            }
+            Some(_) => return Err(not_a_file()),
             None => {}
         }
     }

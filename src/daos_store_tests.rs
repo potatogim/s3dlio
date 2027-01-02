@@ -11,12 +11,15 @@ use super::*;
 use crate::object_error::{object_error, ObjectErrorKind};
 use crate::object_store::{CompressionConfig, WriterOptions};
 use daos::mock::MemDfs;
+use daos::Consistency;
 use futures::StreamExt;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 const WAIT: Duration = Duration::from_secs(10);
+
+const DER_INVAL: i32 = -1003;
 
 /// The libdfs calls whose number the tests pin.
 const COUNTED: [&str; 10] = [
@@ -83,6 +86,20 @@ impl Fixture {
 
     fn seed(&self, path: &str, data: &[u8]) {
         self.dfs().write(path, data).expect("seed");
+    }
+
+    /// The container on a mount with DTX, as another program with `DFS_USE_DTX=1` has it.
+    fn dtx(&self) -> Dfs {
+        let options = options("pool", "cont").consistency(Consistency::Balanced);
+        Dfs::connect_mock_with(self.mem.clone(), &options).expect("mock mount with DTX")
+    }
+
+    /// Rename a new file with `data` over an existing one at `path` with DTX. For some time after
+    /// that DAOS does not see the name when it creates or, without DTX, removes an entry.
+    fn replace_with_dtx(&self, path: &str, data: &[u8]) {
+        self.seed(path, b"replaced");
+        self.seed("/new", data);
+        self.dtx().rename("/new", path).expect("rename over a file");
     }
 
     /// Run `fut` and report its result with the libdfs calls it made.
@@ -655,7 +672,7 @@ async fn put_creates_parents_and_replaces_the_object() {
 }
 
 #[tokio::test]
-async fn put_costs_one_open_write_and_release() {
+async fn put_costs_one_look_open_write_and_release() {
     let f = Fixture::new();
     let (r, calls) = f
         .calls(f.store.put(&uri("p"), Bytes::from_static(b"data")))
@@ -663,7 +680,12 @@ async fn put_costs_one_open_write_and_release() {
     r.expect("put");
     assert_eq!(
         calls,
-        BTreeMap::from([("dfs_open", 1), ("dfs_write", 1), ("dfs_release", 1)])
+        BTreeMap::from([
+            ("dfs_lookup_rel", 1),
+            ("dfs_open", 1),
+            ("dfs_write", 1),
+            ("dfs_release", 1)
+        ])
     );
 }
 
@@ -700,11 +722,13 @@ async fn an_overwrite_makes_a_new_file_and_never_truncates_the_old_one() {
         assert_eq!(
             calls,
             BTreeMap::from([
-                ("dfs_open", 2),
-                ("dfs_stat", 2),
+                // The look of the create, the type, the removal (two looks), the look of the next create.
+                ("dfs_lookup_rel", 5),
+                ("dfs_ostat", 1),
                 ("dfs_remove", 1),
+                ("dfs_open", 1),
                 ("dfs_write", 1),
-                ("dfs_release", 1)
+                ("dfs_release", 7)
             ]),
             "{how}"
         );
@@ -713,26 +737,76 @@ async fn an_overwrite_makes_a_new_file_and_never_truncates_the_old_one() {
 }
 
 /// With fewer servers than its object class needs, DAOS cannot create a file (`EINVAL`). The old
-/// object, which can still be read, must survive that: nothing is removed before a create.
+/// object, which can still be read, must survive that. The create itself does not tell: for an
+/// existing name the `daos` crate answers `EEXIST` before DAOS looks at the class.
 #[tokio::test]
 async fn an_overwrite_that_cannot_create_a_file_keeps_the_old_object() {
     let f = Fixture::new();
     f.seed("/o", b"old");
-    let u = uri("o");
-    for writer in [false, true] {
-        f.mem.fail_next("dfs_open", libc::EINVAL);
-        let (r, calls) = f
-            .calls(async {
-                if writer {
-                    f.store.get_writer(&u).await.map(|_| ())
-                } else {
-                    f.store.put(&u, Bytes::from_static(b"new")).await
-                }
-            })
-            .await;
-        assert_eq!(kind(&r.unwrap_err()), ObjectErrorKind::Other);
-        assert_eq!(calls.get("dfs_remove"), None);
-        assert_eq!(f.dfs().read("/o").unwrap(), b"old");
+    f.seed("/dir/o", b"old");
+    for path in ["o", "dir/o"] {
+        for writer in [false, true] {
+            f.mem.fail_nth("dfs_open", 0, libc::EINVAL, u32::MAX);
+            f.mem
+                .fail_nth("daos_obj_generate_oid2", 0, DER_INVAL, u32::MAX);
+            let u = uri(path);
+            let (r, calls) = f
+                .calls(async {
+                    if writer {
+                        f.store.get_writer(&u).await.map(|_| ())
+                    } else {
+                        f.store.put(&u, Bytes::from_static(b"new")).await
+                    }
+                })
+                .await;
+            f.mem.clear_faults();
+            assert_eq!(kind(&r.unwrap_err()), ObjectErrorKind::Other);
+            assert_eq!(calls.get("dfs_remove"), None);
+            assert_eq!(f.dfs().read(&format!("/{path}")).unwrap(), b"old");
+        }
+    }
+    f.assert_idle().await;
+}
+
+/// DAOS cannot tell the size of a file that has lost a part of its data (`EINVAL`). Such an object
+/// cannot be read, but it can be written anew and deleted.
+#[tokio::test]
+async fn an_object_that_has_lost_data_can_be_overwritten_and_deleted() {
+    let f = Fixture::new();
+    let new = Bytes::from_static(b"new");
+    for path in ["o", "d/o"] {
+        let u = uri(path);
+        f.seed(&format!("/{path}"), b"old");
+        f.mem.fail_nth("dfs_stat", 0, libc::EINVAL, u32::MAX);
+        f.store.stat(&u).await.expect_err("no size");
+        f.store.put(&u, new.clone()).await.expect("put");
+        let writer = f.store.get_writer(&u).await.expect("writer");
+        writer.finalize().await.expect("finalize");
+        // Another client is faster once: the name is looked up again.
+        f.mem.fail_nth("dfs_remove", 0, libc::EAGAIN, 1);
+        f.store.delete(&u).await.expect("delete");
+        f.store.delete_prefix(&uri("d")).await.expect("prefix");
+        f.mem.clear_faults();
+        assert!(!f.dfs().exists(&format!("/{path}")).unwrap());
+    }
+    f.assert_idle().await;
+}
+
+/// In a full pool DAOS refuses each request that needs space, also the one with which the crate
+/// checks a name before it removes it. A delete is what makes room, so it works all the same.
+#[tokio::test]
+async fn a_full_pool_can_be_emptied() {
+    let f = Fixture::new();
+    let names = ["/o", "/d/a", "/d/sub/b"];
+    for n in names {
+        f.seed(n, b"old");
+    }
+    f.mem.fail_nth("dfs_osetattr", 0, libc::ENOSPC, u32::MAX);
+    f.store.delete(&uri("o")).await.expect("delete");
+    f.store.delete_prefix(&uri("d/")).await.expect("prefix");
+    f.mem.clear_faults();
+    for n in names {
+        assert!(!f.dfs().exists(n).unwrap(), "{n}");
     }
     f.assert_idle().await;
 }
@@ -810,80 +884,166 @@ async fn delete_removes_one_object_and_a_missing_one_is_success() {
     f.assert_idle().await;
 }
 
-/// Without DTX, DAOS 2.6.4 and 2.8.1 answer `ENOENT` to the removal of a file that another program
-/// had renamed over an existing one with DTX, and the name stays. That is a failed delete, not an
-/// object that was already gone.
+/// Another program has renamed a file or directory over an existing one on a mount with DTX. For
+/// some time after that DAOS 2.6 and 2.8 cannot remove the name without DTX. That is a failed
+/// delete, not an object that was already gone, and nothing that is there gets lost.
 #[tokio::test]
 async fn a_delete_that_leaves_the_name_is_an_error() {
     let f = Fixture::new();
-    for n in ["/d/a", "/d/b", "/top"] {
-        f.seed(n, b"1");
+    for n in ["/d/a", "/t/sub/x"] {
+        f.replace_with_dtx(n, b"content");
     }
-    f.mem.fail_nth("dfs_remove", 0, libc::ENOENT, u32::MAX);
+    f.seed("/newdir/x", b"");
+    f.dfs().create_dir("/dir").expect("create_dir");
+    let dtx = f.dtx();
+    dtx.rename_dir("/newdir", "/dir").expect("rename_dir");
+    dtx.remove_file("/dir/x").expect("an empty directory");
     let a = uri("d/a");
     let results = [
-        ("delete", f.store.delete(&a).await),
+        ("delete", "/d/a", f.store.delete(&a).await),
         (
             "delete_batch",
+            "/d/a",
             f.store.delete_batch(&[uri("gone"), a.clone()]).await,
         ),
-        ("delete_prefix", f.store.delete_prefix(&uri("d")).await),
+        (
+            "delete_prefix",
+            "/d/a",
+            f.store.delete_prefix(&uri("d")).await,
+        ),
+        (
+            "delete_prefix of a tree",
+            "/t/sub/x",
+            f.store.delete_prefix(&uri("t")).await,
+        ),
         (
             "delete_prefix of the root",
+            "/d",
             f.store.delete_prefix("daos://pool/cont").await,
         ),
-        ("rmdir", f.store.rmdir(&uri("d"), false).await),
-        ("recursive rmdir", f.store.rmdir(&uri("d"), true).await),
-        ("rename", f.store.rename(&a, &uri("copy")).await),
+        ("rmdir", "/dir", f.store.rmdir(&uri("dir"), false).await),
+        (
+            "recursive rmdir",
+            "/t/sub/x",
+            f.store.rmdir(&uri("t"), true).await,
+        ),
+        ("rename", "/d/a", f.store.rename(&a, &uri("copy")).await),
         (
             "delete_exact_object",
+            "/d/a",
             crate::delete_contract::delete_exact_object(&f.store, &a).await,
         ),
+        (
+            "put",
+            "/d/a",
+            f.store.put(&a, Bytes::from_static(b"new")).await,
+        ),
+        ("get_writer", "/d/a", f.store.get_writer(&a).await.map(drop)),
     ];
-    for (what, result) in results {
+    for (what, path, result) in results {
         let e = result.expect_err(what);
         assert_eq!(kind(&e), ObjectErrorKind::Other, "{what}: {e:#}");
         assert!(!crate::delete_contract::is_not_found(&e), "{what}: {e:#}");
-        assert!(format!("{e:#}").contains("DFS_USE_DTX"), "{what}: {e:#}");
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("DFS_USE_DTX=1") && e.contains(path),
+            "{what}: {e}"
+        );
     }
     f.store.delete(&uri("gone")).await.expect("already gone");
+    for n in ["/d/a", "/t/sub/x"] {
+        assert_eq!(f.dfs().read(n).unwrap(), b"content", "{n}");
+    }
 
-    f.seed("/t/sub/x", b"1");
-    let e = f.store.delete_prefix(&uri("t")).await.unwrap_err();
-    assert!(format!("{e:#}").contains("/t/sub/x"), "which one: {e:#}");
+    // With DTX everything works.
+    let store = DaosObjectStore::with_mount(dtx);
+    let new = Bytes::from_static(b"new");
+    store.put(&a, new.clone()).await.expect("put with DTX");
+    assert_eq!(store.get(&a).await.expect("get"), new);
+    store.delete(&a).await.expect("delete with DTX");
+    store.delete_prefix(&uri("t")).await.expect("with DTX");
+    store.rmdir(&uri("dir"), false).await.expect("with DTX");
+    for n in ["/d/a", "/t", "/dir"] {
+        assert!(!f.dfs().exists(n).unwrap(), "{n}");
+    }
+    drop(store);
     f.assert_idle().await;
 }
 
-/// `ENOENT` is also the answer when another client was faster, and it can have made the name
-/// again, or have removed only a part of the directory.
+/// An existing directory stays what it is, also when DAOS does not see its name.
+#[tokio::test]
+async fn a_directory_that_was_renamed_with_dtx_is_never_replaced() {
+    let f = Fixture::new();
+    f.dfs().create_dir("/dir").expect("create_dir");
+    f.seed("/newdir/x", b"content");
+    f.dtx().rename_dir("/newdir", "/dir").expect("rename_dir");
+    f.store.mkdir(&uri("dir")).await.expect("an existing one");
+    let e = f.store.put(&uri("dir"), Bytes::new()).await.unwrap_err();
+    assert!(format!("{e:#}").contains("not a regular file"), "{e:#}");
+    f.store.put(&uri("dir/y"), Bytes::new()).await.expect("put");
+    assert_eq!(f.dfs().read("/dir/x").unwrap(), b"content");
+    f.assert_idle().await;
+}
+
+/// `ENOENT` and, from `daos` 0.2.3 on, `EAGAIN` are also the answers when another client was
+/// faster. It can have made the name again, or have removed only a part of the directory.
 #[tokio::test]
 async fn a_delete_that_loses_a_race_is_tried_again() {
-    let f = Fixture::new();
-    for n in ["/a", "/d/b", "/e/c"] {
-        f.seed(n, b"1");
-    }
-    let lose = || f.mem.fail_nth("dfs_remove", 0, libc::ENOENT, 3);
-    lose();
-    f.store.delete(&uri("a")).await.expect("delete");
-    assert!(!f.dfs().exists("/a").unwrap());
-    lose();
-    f.store.delete_prefix(&uri("d")).await.expect("prefix");
-    assert!(!f.dfs().exists("/d").unwrap());
-    lose();
-    f.store.rmdir(&uri("e"), true).await.expect("rmdir");
-    assert!(!f.dfs().exists("/e").unwrap());
+    for errno in [libc::ENOENT, libc::EAGAIN] {
+        let f = Fixture::new();
+        for n in ["/a", "/d/b", "/e/c", "/o"] {
+            f.seed(n, b"1");
+        }
+        let lose = || f.mem.fail_nth("dfs_remove", 0, errno, 15);
+        lose();
+        f.store.delete(&uri("a")).await.expect("delete");
+        assert!(!f.dfs().exists("/a").unwrap());
+        lose();
+        f.store.delete_prefix(&uri("d")).await.expect("prefix");
+        assert!(!f.dfs().exists("/d").unwrap());
+        lose();
+        f.store.rmdir(&uri("e"), true).await.expect("rmdir");
+        assert!(!f.dfs().exists("/e").unwrap());
+        lose();
+        let new = Bytes::from_static(b"new");
+        f.store.put(&uri("o"), new.clone()).await.expect("put");
+        assert_eq!(f.dfs().read("/o").unwrap(), new);
 
-    // Others that delete the same directory: the directory loses a round, then each of its entries
-    // does. That is more than one name gets.
-    for i in 0..200 {
-        f.seed(&format!("/big/{i}"), b"1");
+        // Others that delete the same directory: the directory loses a round, then each of its
+        // entries does. That is more than one name gets.
+        for i in 0..200 {
+            f.seed(&format!("/big/{i}"), b"1");
+        }
+        f.mem.fail_nth("dfs_remove", 0, errno, 2);
+        for _ in 1..200 {
+            f.mem.fail_nth("dfs_remove", 1, errno, 1);
+        }
+        f.store.delete_prefix(&uri("big")).await.expect("big");
+        assert!(!f.dfs().exists("/big").unwrap());
+        f.assert_idle().await;
     }
-    f.mem.fail_nth("dfs_remove", 0, libc::ENOENT, 2);
-    for _ in 1..200 {
-        f.mem.fail_nth("dfs_remove", 1, libc::ENOENT, 1);
+}
+
+/// A name that others make again after each removal is an error that says so, and not the advice to
+/// use DTX, which would not help.
+#[tokio::test]
+async fn a_delete_that_always_loses_the_race_is_throttled() {
+    let f = Fixture::new();
+    f.seed("/d/a", b"1");
+    f.mem.fail_nth("dfs_remove", 0, libc::EAGAIN, u32::MAX);
+    let a = uri("d/a");
+    for (what, result) in [
+        ("delete", f.store.delete(&a).await),
+        ("delete_prefix", f.store.delete_prefix(&uri("d")).await),
+        ("put", f.store.put(&a, Bytes::new()).await),
+    ] {
+        let e = result.expect_err(what);
+        assert_eq!(kind(&e), ObjectErrorKind::Throttled, "{what}: {e:#}");
+        let e = format!("{e:#}");
+        assert!(e.contains("again") && !e.contains("DTX"), "{what}: {e}");
     }
-    f.store.delete_prefix(&uri("big")).await.expect("big");
-    assert!(!f.dfs().exists("/big").unwrap());
+    f.mem.clear_faults();
+    assert_eq!(f.dfs().read("/d/a").unwrap(), b"1");
     f.assert_idle().await;
 }
 
@@ -1139,10 +1299,14 @@ async fn a_listing_and_exists_ask_for_types_and_not_for_sizes() {
     for i in 0..3 {
         f.seed(&format!("/d/{i}"), b"data");
     }
-    let (keys, calls) = f.calls(f.store.list(&uri("d/"), true)).await;
+    // With the cache of directories, as it is by default.
+    let options = ConnectOptions::new("pool", "cont");
+    let mount = Dfs::connect_mock_with(f.mem.clone(), &options).expect("mock mount");
+    let store = DaosObjectStore::with_mount(mount);
+    let (keys, calls) = f.calls(store.list(&uri("d/"), true)).await;
     assert_eq!(keys.expect("list").len(), 3);
-    // The prefix and three entries.
-    assert_eq!(calls.get("dfs_lookup_rel"), Some(&4), "{calls:?}");
+    // The type of the prefix, its directory and three entries.
+    assert_eq!(calls.get("dfs_lookup_rel"), Some(&5), "{calls:?}");
     assert_eq!(calls.get("dfs_stat"), None, "{calls:?}");
     let (found, calls) = f.calls(f.store.exists(&uri("d/0"))).await;
     assert!(found.expect("exists"));

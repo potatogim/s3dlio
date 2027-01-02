@@ -70,10 +70,9 @@ killed (`SIGKILL`, `SIGTERM` without a handler) or calls `os._exit`.
 **When a server does not answer, a call can outlast that wait**, because it cannot be interrupted: a daemon thread is
 then still inside libdaos when the process ends. With version 0.2.0 of the `daos` crate this could crash the exit. With
 the only server of a 2.6.4 system paused while such threads were reading, 4 of 132 Python processes ended with SIGSEGV
-instead of their exit status. With 0.2.1, the oldest version that s3dlio now accepts, none of 132 did, and each took
-about 7 seconds to end. With a server that answers no run crashed: 60 runs each with Python 3.11 and 3.12 on 2.6.4, and
-120 each with 3.11, 3.12 and 3.13 on 2.8.1. A program whose exit status matters should still stop and join its threads
-before it ends.
+instead of their exit status. With version 0.2.1 none of 132 did, and each took about 7 seconds to end. With a server
+that answers no run crashed: 60 runs each with Python 3.11 and 3.12 on 2.6.4, and 120 each with 3.11, 3.12 and 3.13 on
+2.8.1. A program whose exit status matters should still stop and join its threads before it ends.
 
 ## Behaviour
 
@@ -100,8 +99,8 @@ object, an empty or a partial one, and a killed writer can leave any of these. S
 the `latest.json` of a checkpoint, which only `file://` replaces atomically: read checkpoints after the writer has
 finished. More in detail:
 
-- The old object is deleted only after DAOS has refused to create the path because it exists. A `put` that cannot create a
-  file at all, for example with too few servers for the object class, leaves the old object as it was.
+- The old object is deleted only when DAOS can create a new file in its directory. When it cannot, for example with too few
+  servers for the object class, the `put` is an error and leaves the old object as it was.
 - The new file has the object class, chunk size and permissions of any new file in its directory. It keeps none that
   were set on the old file, and none of its extended attributes.
 - When several writers write one path at the same time, the last one to create it wins, and the object is that
@@ -110,18 +109,34 @@ finished. More in detail:
   time leaves nothing behind. `daos fs check <pool> <container> --flags=print` counts such files and `--flags=remove`
   deletes them; it needs the container to itself.
 - Something that is not a regular file is never replaced: a `put` on a directory or a symbolic link is an error.
-- Overwriting costs four more calls to DAOS than a new object, whatever the size.
+- Overwriting costs more requests to DAOS than a new object, whatever the size. In a test with 2.8.1 it took about four
+  times as long as a new object for 4 KiB, and about twice as long for 1 MiB.
 
 **Files that another program has renamed over existing ones can resist a delete.** This concerns containers in the default
 (relaxed) mode, which s3dlio mounts without distributed transactions (DTX). When another program has replaced a file by
-renaming a new one over it on a mount with DTX (for example with `DFS_USE_DTX=1`), DAOS 2.6.4 and 2.8.1 answer a removal
-without DTX with "no such entry": the content is lost, but the name stays.
+renaming a new one over it on a mount with DTX (for example with `DFS_USE_DTX=1`), DAOS 2.6 and 2.8 cannot remove the name
+without DTX for some time.
 
-- `delete`, `delete_prefix`, `rmdir` and the delete at the end of a `rename` report this as an error. Run the delete again
-  with `DFS_USE_DTX=1` in the environment that starts the process: it then removes the name.
-- A `put` to such a name works, and the new object reads back right. But the name still cannot be deleted without DTX, and the
-  data of the replaced file has no name any more and keeps its space, see `daos fs check` above.
+- `delete`, `delete_prefix`, `rmdir`, a `put` over the object and the delete at the end of a `rename` report this as an
+  error, and the object keeps its content, unless the pool is full: then it is emptied. A recursive delete ends there:
+  what it deleted before stays deleted. Run the call again with `DFS_USE_DTX=1` in the environment that starts the
+  process: it then works.
+- Do not count on waiting. In tests the state was over after 45 seconds in which nothing used the pool, and it was still
+  there after 90 seconds while other containers of the pool were in use.
+- Other programs can lose data here. On such a mount libdfs itself answers a removal with "no such entry", keeps the
+  name and empties the file, and it creates a new empty file or directory in place of the existing one. The `daos` crate,
+  from 0.2.2 on, looks at the name first.
 - s3dlio does not make such files: its `rename` is a copy and a delete.
+
+**When another program moves or replaces a directory, a read can still return the old files.** s3dlio keeps directories
+open to find paths faster, and its reads (`get`, `head`, `stat`, `exists`, `list`) use them. Writes and deletes look up
+every directory of their path each time, so after such a change they can work on another file than the one that was read
+before. Set `S3DLIO_DAOS_DIR_CACHE=0` when other programs do this to directories that s3dlio reads; reads take longer
+then. Directories behind a symbolic link are not kept.
+
+Symbolic links in the directories of a path are followed. Before version 0.2.3 of the `daos` crate, some of them led to
+the wrong directory, and a path that went on below a link to a file could crash the process. So s3dlio needs 0.2.3 or
+newer.
 
 **Errors** carry the URI, the DAOS call that failed and its error code. A missing file is "not found". A
 missing pool or container is not: it is reported as an error, so that `delete` never takes a misspelt
@@ -147,8 +162,8 @@ When a server dies:
 - **More failures than `rd_fac`**, before a rebuild, make DAOS refuse the container: every call fails with `DER_RF`, never
   with "not found" (seen on 2.6.4, not tried on 2.8.1).
 - **An explicit class needs its servers for every write.** With fewer servers than the class needs (five for
-  `EC_4P1`), DAOS refuses to create a file: `EINVAL`, on 2.6.4 and 2.8.1. The object that the `put` was to replace stays
-  as it was, and reads go on.
+  `EC_4P1`), DAOS refuses to create a file: `EINVAL`, or `DER_INVAL` for a `put` over an existing object, on 2.6.4 and
+  2.8.1. The object that the `put` was to replace stays as it was, and reads go on.
 - **DAOS 2.8.1 can end the whole process on a write** when fewer targets than servers are left: libdaos stops with a
   failed assertion in `reserve_grp_by_rf`, which s3dlio cannot catch. One dead server is enough if every engine has only
   one target. Reads worked, and with two targets per engine writes did too (three servers, one dead). 2.6.4 has no such check.
@@ -211,6 +226,11 @@ Writes of new files, with 1 / 4 / 16 threads:
   processes, or give every process its own cores: then the default is right.
 - **A listing asks DAOS for the type of every entry, but not for its size.** 4,000 files in one directory took 0.5 s
   (median of five runs, measured later, with version 0.2.0 of the crate).
+- **Overwrites and deletes are slower with version 0.2.3 of the crate than with 0.2.1.** They look up every directory of the
+  path each time, and check a name before they remove it. On the same system, with one and four threads, overwriting
+  objects of 4 KiB and 1 MiB took 16 to 25% longer (29 instead of 24 ms for 4 KiB and one thread), deleting them one by
+  one 20 to 25%, and a recursive delete 27 to 48% (medians of five runs). Reads and new objects took about as long as
+  before. The tables above were not measured again.
 - **Waiting costs CPU time.** libdfs polls: one thread that reads keeps one core busy all the time.
 - **A `get` is one call.** Large objects are faster in parallel ranges: 128 MiB took a `get` 748 MiB/s, and eight
   `get_range` calls of 16 MiB at once 1,235 MiB/s.
